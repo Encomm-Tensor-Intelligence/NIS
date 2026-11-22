@@ -98,6 +98,10 @@ class DB:
             "tested_ctx": "INTEGER",
             "peak_vram_mib": "INTEGER",
             "model_label": "TEXT",
+            "quant": "TEXT",
+            "artifact_sha256": "TEXT",
+            "hardware_fingerprint": "TEXT",
+            "workload": "TEXT",
         }
         for c, decl in add.items():
             if decl and c not in cols:

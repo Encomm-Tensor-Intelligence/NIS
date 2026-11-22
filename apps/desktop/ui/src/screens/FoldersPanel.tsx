@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { api } from "../api";
 import { Btn } from "../components";
+import { pickFolder, isNativeShell } from "../native";
 
 // Model Folders: where NIS looks for models you already have.
 // Zero-copy: files stay where they are; NIS only remembers their paths.
@@ -76,6 +77,12 @@ export function FoldersPanel({ onChange }: { onChange?: () => void }) {
             <input style={{ flex: 1, minWidth: 240 }} value={newPath} onChange={(e) => setNewPath(e.target.value)}
                    placeholder="Add a folder path, e.g. D:\AI\Models" onKeyDown={(e) => e.key === "Enter" && newPath.trim() && add()}
                    title={FOLDER_PICKER_HELP} />
+            {isNativeShell() ? (
+              <Btn onClick={async () => {
+                const picked = await pickFolder("Select a folder containing models");
+                if (picked) { setNewPath(picked); }
+              }}>Browse…</Btn>
+            ) : null}
             <Btn kind="primary" onClick={add} disabled={busy || !newPath.trim()}>Add Folder</Btn>
             <Btn onClick={() => scan()} disabled={busy || !folders.some((f) => f.enabled)}>Scan Folders</Btn>
           </div>
@@ -83,6 +90,12 @@ export function FoldersPanel({ onChange }: { onChange?: () => void }) {
             <span className="row-k">Default download location</span>
             <input style={{ flex: 1, minWidth: 240 }} value={downloadDir}
                    onChange={(e) => setDownloadDir(e.target.value)} />
+            {isNativeShell() ? (
+              <Btn onClick={async () => {
+                const picked = await pickFolder("Select the default download location");
+                if (picked) setDownloadDir(picked);
+              }}>Browse…</Btn>
+            ) : null}
             <Btn onClick={() => api.setDownloadDir(downloadDir).then((r: any) => {
               setMsg(`Downloads will be saved to ${r.download_dir} (${r.free_gib} GiB free).`);
               refresh();

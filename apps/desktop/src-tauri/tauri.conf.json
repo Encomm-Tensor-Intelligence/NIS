@@ -10,6 +10,7 @@
     "beforeBuildCommand": ""
   },
   "app": {
+    "withGlobalTauri": true,
     "windows": [
       {
         "title": "NEXUS Inference Studio",
@@ -25,7 +26,14 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis"],
-    "resources": []
+    "targets": [
+      "nsis"
+    ],
+    "externalBin": [
+      "binaries/nis-control"
+    ],
+    "resources": {
+      "../../../packaging/dist/nis-control/_internal/": "_internal/"
+    }
   }
 }

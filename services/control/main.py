@@ -30,6 +30,7 @@ from ..backends.ninfer import NInferAdapter
 from ..backends.base import RuntimeConfig, CompatStatus
 from ..backends.registry import ReleaseInstaller, BACKEND_CATALOG
 from ..backends.prepare import prepare_for_backend
+from ..backends.ninfer_convert import NinferConverter, ConvertError, recipe_for
 from ..control.db import DB, now_iso
 from ..control.runtime import RuntimeManager
 from ..hardware.profiler import scan as hw_scan
@@ -81,6 +82,7 @@ telemetry = TelemetryCollector()
 catalog = Catalog()
 downloads = DownloadManager(db, MODELS_DIR)
 library = ModelLibrary(db)
+converter = NinferConverter(db)
 
 app = FastAPI(title="NEXUS Inference Studio Control Plane", version="1.0.0")
 app.add_middleware(
@@ -715,6 +717,135 @@ async def set_download_dir(req: DownloadDirRequest) -> dict[str, Any]:
     return {"download_dir": str(p.resolve()),
             "free_gib": round(psutil.disk_usage(str(p)).free / 1024**3, 1)}
 
+
+# --------------------------------------------------------------------------
+# NInfer conversion (explicit user trigger; never at launch)
+# --------------------------------------------------------------------------
+@app.get("/api/models/{artifact_id}/convert/ninfer/availability")
+async def convert_availability(artifact_id: str) -> dict[str, Any]:
+    art = get_artifact(artifact_id)
+    arch = art.get("arch")
+    if not arch and str(art["local_path"]).lower().endswith(".gguf"):
+        try:
+            from ..models.gguf import read_metadata, architecture_summary
+            arch = architecture_summary(read_metadata(art["local_path"]).kv)["arch"]
+        except Exception:
+            arch = None
+    info = converter.availability(str(arch) if arch else None)
+    existing = converter.find_existing_conversion(art.get("sha256"), Path(art["local_path"]))
+    if existing:
+        info["existing_artifact"] = str(existing)
+    info["cache_dir"] = str(converter.cache_dir())
+    info["source_dir"] = str(converter.source_dir())
+    info["venv_dir"] = str(converter.venv_dir())
+    return info
+
+
+class ConvertDirsRequest(BaseModel):
+    source_dir: Optional[str] = None
+    cache_dir: Optional[str] = None
+    venv_dir: Optional[str] = None
+
+
+@app.post("/api/models/convert/ninfer/dirs")
+async def set_convert_dirs(req: ConvertDirsRequest) -> dict[str, Any]:
+    return converter.set_dirs(req.source_dir, req.cache_dir, req.venv_dir)
+
+
+@app.post("/api/models/{artifact_id}/convert/ninfer")
+async def start_conversion(artifact_id: str) -> dict[str, Any]:
+    """Explicit user action: run the documented GGUF→ninfer conversion (CPU)."""
+    art = get_artifact(artifact_id)
+    job_id = uuid.uuid4().hex[:12]
+    prog = {"status": "starting", "kind": "convert", "artifact": art["file_name"], "events": []}
+    _state["bench_progress"][f"convert-{job_id}"] = prog
+
+    def cb(e: dict) -> None:
+        prog["last_stage"] = e.get("stage")
+        prog["events"].append(e)
+
+    async def task():
+        try:
+            r = await asyncio.to_thread(converter.run_conversion, art["local_path"], cb)
+            prog.update({"status": "done", **r})
+            # register the converted artifact so it appears in My Models
+            from pathlib import Path as _P
+            out = _P(r["artifact"])
+            if out.is_file():
+                aid = register_artifact(out, source="download", repo_id=None,
+                                        sha256=None, kind="ninfer")
+                prog["artifact_id"] = aid
+        except ConvertError as e:
+            prog.update({"status": "error", "error": str(e)[:400]})
+        except Exception as e:
+            log.exception("conversion failed")
+            prog.update({"status": "error", "error": f"{type(e).__name__}: {e}"[:400]})
+
+    _state["bench_jobs"][f"convert-{job_id}"] = asyncio.get_event_loop().create_task(task())
+    return {"convert_id": f"convert-{job_id}", "status": "started",
+            "note": "CPU conversion; the original GGUF is never modified"}
+
+
+@app.get("/api/models/convert/{job_id}")
+async def convert_status(job_id: str) -> dict[str, Any]:
+    prog = _state["bench_progress"].get(job_id)
+    if not prog:
+        raise HTTPException(404, "unknown conversion job")
+    return {"job_id": job_id, **prog}
+
+
+# --------------------------------------------------------------------------
+# First-launch suggestions (P5): never scan a whole drive silently — each
+# candidate is existence-verified and only top-level entries are counted.
+# --------------------------------------------------------------------------
+@app.get("/api/firstlaunch/suggestions")
+async def firstlaunch_suggestions() -> dict[str, Any]:
+    home = Path.home()
+    candidates = [
+        home / ".cache" / "lm-studio" / "models",
+        home / ".lmstudio" / "models",
+        home / "Documents" / "models",
+        Path("D:/") / "AI" / "Models",
+        Path("D:/") / "LLMs" / "GGUF",
+    ]
+    found = []
+    for c in candidates:
+        try:
+            if not c.is_dir():
+                continue
+            count = 0
+            for root, dirs, files in os.walk(c):
+                dirs[:] = dirs[:64]
+                if str(root).count(os.sep) - str(c).count(os.sep) > 6:
+                    dirs[:] = []
+                    continue
+                count += sum(1 for f in files if f.lower().endswith((".gguf", ".ninfer")))
+                if count > 500:
+                    break
+            found.append({"path": str(c), "model_count": count,
+                          "likely_models": count > 0})
+        except OSError:
+            continue
+    # default download dir: largest-free fixed drive besides C:
+    best = None
+    for drive in ("D:\\", "E:\\", "F:\\"):
+        try:
+            import psutil as _ps
+            u = _ps.disk_usage(drive)
+            if best is None or u.free > best[1]:
+                best = (drive, u.free)
+        except Exception:
+            continue
+    hw = _state["hardware"] or {}
+    return {
+        "model_folder_candidates": found,
+        "suggested_download_dir": best[0] if best else str(MODELS_DIR),
+        "registered_folders": [f["path"] for f in library.list_folders()],
+        "has_models": bool(db.query("SELECT id FROM model_artifacts LIMIT 1")),
+        "gpu": (hw.get("gpus") or [{}])[0].get("name") if hw.get("gpus") else None,
+        "note": "candidates are only offered if they exist; nothing is scanned or modified automatically",
+    }
+
 # --------------------------------------------------------------------------
 # Runtime
 # --------------------------------------------------------------------------
@@ -1044,13 +1175,16 @@ async def _bench_task(job_id: str, art: dict[str, Any], req: BenchmarkRequest) -
                 pid = uuid.uuid4().hex[:12]
                 cfg_full = json.loads(cand["config_json"])
                 db.exec("""INSERT INTO profiles(id,name,artifact_id,backend_id,backend_build,config_json,fingerprint,objective,
-                           created_at,updated_at,validation_state,benchmark_id,recommended,decode_tps,prefill_tps,ttft_ms,tested_ctx,peak_vram_mib)
-                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                           created_at,updated_at,validation_state,benchmark_id,recommended,decode_tps,prefill_tps,ttft_ms,tested_ctx,peak_vram_mib,
+                           quant,artifact_sha256,workload)
+                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (pid, f"optimized-{now}", art["id"], cand["backend_id"], cand["backend_build"],
                          json.dumps({k: v for k, v in cfg_full.items() if k != "context_tokens"}),
                          fp, "balanced", now, now, "validated", cand["id"], 1,
                          cand.get("decode_tps"), cand.get("prefill_tps"), cand.get("ttft_ms"),
-                         cfg_full.get("context_tokens"), cand.get("peak_vram_mib")))
+                         cfg_full.get("context_tokens"), cand.get("peak_vram_mib"),
+                         art.get("quant"), art.get("sha256"),
+                         "uncached 1024-token prompt -> 256 generated tokens (chat protocol, 2 repeats)"))
                 agg["new_recommendation"] = {"profile_id": pid, "decode_tps": cand.get("decode_tps"),
                                              "note": "measured >10% faster than previous recommendation; "
                                                      "previous profile kept and demoted"}

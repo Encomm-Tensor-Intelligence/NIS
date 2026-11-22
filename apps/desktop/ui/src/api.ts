@@ -67,6 +67,7 @@ export const api = {
   profiles: () => j("/api/profiles"),
   applyProfile: (id: string) => j(`/api/profiles/${id}/apply`, { method: "POST" }),
   telemetry: () => j("/api/telemetry/current"),
+  firstlaunch: () => j("/api/firstlaunch/suggestions"),
   diagnostics: () => j("/api/diagnostics/export"),
 };
 

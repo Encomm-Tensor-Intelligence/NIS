@@ -14,7 +14,9 @@ def _data_dir() -> Path:
         return Path(os.environ["NIS_DATA_DIR"])
     # PyInstaller: sys.executable is nis-control.exe; repo dev runs use this file's dir
     if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent / "NIS-data"
+        # installed under Program Files: per-user data MUST go to %LOCALAPPDATA%
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        return Path(base) / "NIS" / "data"
     return Path(__file__).resolve().parents[2] / "data"
 
 

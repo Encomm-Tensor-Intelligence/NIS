@@ -8,12 +8,14 @@ export function Home({ onNavigate, tel, runtime }: any) {
   const [health, setHealth] = useState<any>(null);
   const [best, setBest] = useState<any>(null);
   const [scanning, setScanning] = useState(false);
+  const [firstRun, setFirstRun] = useState<any>(null);
 
   const refresh = async () => {
     try {
       setHw(await api.hardware());
       setModels(await api.localModels());
       setHealth(await api.health());
+      if (firstRun === null) setFirstRun(await api.firstlaunch().catch(() => false));
     } catch (e: any) { /* offline */ }
   };
   useEffect(() => { refresh(); const t = setInterval(refresh, 10000); return () => clearInterval(t); }, []);
@@ -28,7 +30,22 @@ export function Home({ onNavigate, tel, runtime }: any) {
 
   return (
     <div className="screen">
-      <h1>Home</h1>
+      <h1>Dashboard</h1>
+      {firstRun && firstRun !== false && !firstRun.has_models && (
+        <div className="card opt-card">
+          <div className="opt-title">Welcome — let's get your first model running</div>
+          <ol style={{ margin: "0 0 8px 18px", fontSize: 13 }}>
+            <li>Pick where downloads are saved, and add folders with models you already have → <Btn onClick={() => onNavigate("mymodels")}>My Models</Btn></li>
+            <li>Search Hugging Face → <Btn onClick={() => onNavigate("discover")}>Find Models</Btn></li>
+            <li>Select a model and click <b>Auto Optimize</b> — NIS benchmarks and picks the fastest verified settings</li>
+            <li><b>Run / Chat</b> — use it immediately, locally, no account</li>
+          </ol>
+          {firstRun.gpu && <div className="muted small">Detected GPU: {firstRun.gpu} · suggested download folder: {firstRun.suggested_download_dir}</div>}
+          {firstRun.model_folder_candidates?.filter((c: any) => c.likely_models).length > 0 && (
+            <div className="muted small">Found existing model folders: {firstRun.model_folder_candidates.filter((c: any) => c.likely_models).map((c: any) => c.path).join(", ")}</div>
+          )}
+        </div>
+      )}
       {health && !health.hardware_scanned && (
         <Banner kind="warn">Hardware not scanned yet — run a scan for real measurements and memory planning.</Banner>
       )}

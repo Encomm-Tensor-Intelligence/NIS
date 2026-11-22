@@ -15,6 +15,49 @@ export function AutoOptimize({ runtime, onNavigate }: any) {
   const [compBackends, setCompBackends] = useState<string[]>(["llama.cpp"]);
   const [compJob, setCompJob] = useState<string | null>(null);
   const [compStatus, setCompStatus] = useState<any>(null);
+  // one-click staging: preparation happens BEFORE trials, with visible stages
+  const [prepStage, setPrepStage] = useState<string | null>(null);
+  const [prepInfo, setPrepInfo] = useState<any[]>([]);
+  const [convertJob, setConvertJob] = useState<string | null>(null);
+  const [convertStatus, setConvertStatus] = useState<any>(null);
+
+  useEffect(() => {
+    if (!convertJob) return;
+    const poll = setInterval(async () => {
+      try {
+        const r = await fetch(`/api/models/convert/${convertJob}`).then((x) => x.json());
+        setConvertStatus(r);
+        if (r.status === "done" || r.status === "error") clearInterval(poll);
+      } catch { /* */ }
+    }, 3000);
+    return () => clearInterval(poll);
+  }, [convertJob]);
+
+  const convertNow = async (artifactId: string) => {
+    const r = await fetch(`/api/models/${artifactId}/convert/ninfer`, { method: "POST" }).then((x) => x.json());
+    setConvertJob(r.convert_id);
+    setPrepStage("Converting GGUF → ninfer (CPU; may take a long time)…");
+  };
+
+  // P3: resolve preparation for every selected backend before trials start.
+  const prepareBackends = async (artifactId: string, list: string[]): Promise<string[]> => {
+    const ready: string[] = [];
+    const infos: any[] = [];
+    for (const b of list) {
+      setPrepStage(`Preparing ${b}…`);
+      try {
+        const r = await fetch(`/api/models/${artifactId}/prepare/${b}`).then((x) => x.json());
+        infos.push({ backend: b, ...r });
+        if (r.status === "READY") ready.push(b);
+        else if (b === "ninfer" && r.status === "NEEDS_DOWNLOAD" && artifactId) {
+          // published conversion available on HF — surface it; benchmark proceeds with llama.cpp
+          infos[infos.length - 1].hint = `open Find Models → ${r.recommended_repo} to download the publisher conversion`;
+        }
+      } catch { /* keep going with the others */ }
+    }
+    setPrepInfo(infos);
+    return ready;
+  };
 
   useEffect(() => {
     api.localModels().then((ms) => {
@@ -56,8 +99,13 @@ export function AutoOptimize({ runtime, onNavigate }: any) {
   const runCompetition = async () => {
     setErr(null); setCompStatus(null);
     try {
+      const ready = await prepareBackends(artifactId, compBackends);
+      if (!ready.length) {
+        setErr("No selected backend is ready for this model — see preparation notes below.");
+        return;
+      }
       const r = await api.startCompetition({
-        artifact_id: artifactId, backends: compBackends, contexts: [4096, 8192],
+        artifact_id: artifactId, backends: ready, contexts: [4096, 8192],
         repeats: 2,
         per_backend_config: {
           "llama.cpp": { gpu_layers: 999, cpu_moe: true, moe_cache_mib: 512, moe_cache_cpu_share: 0.5, flash_attn: "on", kv_k: "q8_0", kv_v: "q8_0" },
@@ -249,6 +297,24 @@ export function AutoOptimize({ runtime, onNavigate }: any) {
             </>
           );
         })()}
+        {prepStage && <Banner kind="info">{prepStage}</Banner>}
+        {prepInfo.map((p: any, i: number) => (
+          <div key={i} className="row">
+            <span className="mono small">{p.backend}</span>
+            <StatusPill status={p.status === "READY" ? "READY" : p.status === "NEEDS_DOWNLOAD" ? "warn" : "UNKNOWN"} />
+            <span className="muted small">{p.hint || p.reason || (p.status === "READY" ? "native artifact" : "")}</span>
+            {p.status === "NEEDS_DOWNLOAD" && p.recommended_repo && (
+              <Btn onClick={() => onNavigate({ details: p.recommended_repo })}>Get conversion from Find Models →</Btn>
+            )}
+          </div>
+        ))}
+        {convertStatus && (
+          <Banner kind={convertStatus.status === "error" ? "error" : convertStatus.status === "done" ? "info" : "warn"}>
+            conversion: {convertStatus.status} {convertStatus.last_stage ? `· stage ${convertStatus.last_stage}` : ""}
+            {convertStatus.error ? ` — ${convertStatus.error}` : ""}
+            {convertStatus.status === "done" ? ` — ${convertStatus.artifact}` : ""}
+          </Banner>
+        )}
         {compStatus?.status === "running" && <Banner kind="info">Standardized trials in progress — the runtime is being switched between backends; chat is unavailable until it finishes.</Banner>}
         {compStatus?.status === "error" && <Banner kind="error">{compStatus.error}</Banner>}
       </div>
