@@ -28,6 +28,10 @@ def _interp(xs: list[float], ys: list[float], x: float) -> tuple[float, str] | N
         return None
     for i in range(len(xs2) - 1):
         if xs2[i] <= x <= xs2[i + 1]:
+            if x == xs2[i]:
+                return (ys2[i], "measured")
+            if x == xs2[i + 1]:
+                return (ys2[i + 1], "measured")
             if xs2[i + 1] == xs2[i]:
                 return (ys2[i], "measured")
             f = (x - xs2[i]) / (xs2[i + 1] - xs2[i])

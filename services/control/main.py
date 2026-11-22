@@ -851,7 +851,8 @@ if UI_DIST.is_dir():
 
     @app.get("/")
     async def root_index():
-        return FileResponse(str(UI_DIST / "index.html"))
+        from fastapi.responses import RedirectResponse
+        return RedirectResponse("/ui/")
 
 
 if __name__ == "__main__":
