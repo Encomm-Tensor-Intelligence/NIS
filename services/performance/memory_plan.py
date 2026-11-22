@@ -167,3 +167,133 @@ def memory_plan(gg: GgufModel, config: dict[str, Any], gpu_vram_total_mib: int |
     plan["context_capacity_tokens"] = cfg_ctx
     plan["parallel_slots"] = slots
     return plan
+
+
+def recommend_placement(gg: GgufModel, config: dict[str, Any], gpu_vram_total_mib: int | None,
+                        gpu_vram_free_mib: int | None, ram_available_mib: int | None,
+                        backend: str = "llama.cpp") -> dict[str, Any]:
+    """Phase D repair: find a hybrid placement that FITS instead of only reporting
+    the full-GPU verdict. Never treats total model size as required VRAM when the
+    backend supports hybrid placement (llama.cpp -ngl/--cpu-moe, ninfer host residency).
+
+    Returns {feasibility for requested config, recommendation with its own plan}.
+    """
+    requested = memory_plan(gg, config, gpu_vram_total_mib, gpu_vram_free_mib,
+                            ram_available_mib, gpu_layers=config.get("gpu_layers", 999))
+    out: dict[str, Any] = {
+        "backend": backend,
+        "requested_feasibility": requested["feasibility"],
+        "requested_plan": requested,
+        "recommendation": None,
+    }
+    if requested["feasibility"] == "FITS_PREDICTED" or gpu_vram_total_mib is None:
+        return out
+
+    summary = architecture_summary(gg.kv)
+    n_layers = summary["block_count"] or 0
+    if not n_layers:
+        out["recommendation_reason"] = "UNAVAILABLE: no block_count in metadata"
+        return out
+    is_moe = summary["expert_count"] is not None
+
+    # Candidate placements, coarse -> fine, bounded (no exhaustive search):
+    candidates: list[dict[str, Any]] = []
+    if is_moe:
+        # llama.cpp-style: dense layers fully on GPU, experts host-resident + hot cache
+        for cache in (512, 1024, 2048):
+            candidates.append({"gpu_layers": 999, "cpu_moe": True, "moe_cache_mib": cache,
+                               "kv_k": config.get("kv_k", "auto"), "kv_v": config.get("kv_v", "auto"),
+                               "context_tokens": config.get("context_tokens", 8192)})
+    # partial dense offload ladder, largest-first
+    for ngl_frac in (0.8, 0.6, 0.5, 0.4):
+        candidates.append({"gpu_layers": max(int(n_layers * ngl_frac), 1),
+                           "cpu_moe": is_moe, "moe_cache_mib": 512 if is_moe else 0,
+                           "kv_k": config.get("kv_k", "auto"), "kv_v": config.get("kv_v", "auto"),
+                           "context_tokens": config.get("context_tokens", 8192)})
+    # shrink context as last resort (KV is the other big lever)
+    for ctx_scale in (0.5, 0.25):
+        candidates.append({"gpu_layers": max(int(n_layers * 0.5), 1), "cpu_moe": is_moe,
+                           "moe_cache_mib": 512 if is_moe else 0,
+                           "kv_k": "q8_0", "kv_v": "q8_0",
+                           "context_tokens": max(int(config.get("context_tokens", 8192) * ctx_scale), 2048)})
+
+    for cand in candidates:
+        plan = memory_plan(gg, cand, gpu_vram_total_mib, gpu_vram_free_mib, ram_available_mib,
+                           gpu_layers=cand["gpu_layers"])
+        if plan["feasibility"] == "FITS_PREDICTED":
+            out["recommendation"] = {
+                "config": cand,
+                "plan": plan,
+                "provenance": "CALCULATED-from-tensor-metadata",
+                "note": ("hybrid placement found — total model size is NOT required in VRAM; "
+                         "verify with a load before trusting"),
+            }
+            return out
+    out["recommendation_reason"] = ("no bounded candidate fits — DOES_NOT_FIT for all "
+                                    f"{len(candidates)} placements tried (expert/host split, "
+                                    "layer ladders, context reduction)")
+    return out
+
+
+def ninfer_memory_plan(artifact_size_bytes: int, config: dict[str, Any],
+                       gpu_vram_total_mib: int | None, gpu_vram_free_mib: int | None,
+                       ram_available_mib: int | None,
+                       documented_expert_bytes: int | None = None) -> dict[str, Any]:
+    """ninfer placement model (Phase D, backend-aware).
+
+    With --expert-residency host: routed experts live in pinned host memory; the
+    rest of the artifact is device-resident. Expert byte split comes from the
+    backend's own shipped config (documented evidence) when available — labeled
+    ESTIMATED, never exact.
+    """
+    MIB = 1048576
+    total_mib = artifact_size_bytes / MIB
+    if documented_expert_bytes:
+        expert_mib = documented_expert_bytes / MIB
+        prov = "ESTIMATED(backend-documented-config)"
+    else:
+        expert_mib = total_mib * 0.7   # typical routed-expert share for Inkling-class
+        prov = "ESTIMATED(typical-share-weak)"
+    dense_mib = total_mib - expert_mib
+    ctx = int(config.get("context_tokens", 4096))
+    # KV bytes unknown for .ninfer artifacts -> ESTIMATED from bf16 KV default & model facts if any
+    kv_mib: float | None = None
+    kv_prov = "UNAVAILABLE(no-metadata-in-.ninfer-from-here)"
+    if config.get("gguf_facts"):
+        f = config["gguf_facts"]
+        if f.get("bytes_per_token"):
+            kv_mib = f["bytes_per_token"] * ctx / MIB
+            kv_prov = "CALCULATED(gguf-metadata)"
+    cache_mib = float(config.get("moe_cache_mib") or 0)
+    headroom = float(config.get("kv_headroom_mib") or 1024)  # ninfer default kv-headroom 1024
+    reserve = float(config.get("vram_reserve_mib") or 512)
+    vram_total = dense_mib + (kv_mib or 0) + cache_mib + headroom + reserve
+    ram_total = expert_mib + max(total_mib * 0.04, 256)  # staging/buffers ESTIMATED
+    fits = vram_total <= gpu_vram_total_mib * 0.97 if gpu_vram_total_mib else None
+    ram_ok = ram_total <= ram_available_mib if ram_available_mib else None
+    plan = {
+        "backend": "ninfer",
+        "artifact_mib": round(total_mib, 1),
+        "components": {
+            "dense_device_vram_mib": round(dense_mib, 1),
+            "experts_host_ram_mib": round(expert_mib, 1),
+            "expert_cache_vram_mib": cache_mib,
+            "kv_vram_mib_at_capacity": round(kv_mib, 1) if kv_mib else None,
+            "kv_headroom_mib": headroom,
+            "vram_reserve_mib": reserve,
+            "vram_total_mib": round(vram_total, 1),
+            "ram_total_mib": round(ram_total, 1),
+        },
+        "provenance": {"experts": prov, "kv": kv_prov,
+                       "dense": "ESTIMATED(artifact-size-minus-experts)",
+                       "ram_buffers": "ESTIMATED"},
+        "feasibility": ("FITS_PREDICTED" if fits and ram_ok else
+                        "NEEDS_MORE_MEMORY" if fits is False or ram_ok is False else "UNKNOWN"),
+        "warnings": [],
+        "context_capacity_tokens": ctx,
+    }
+    if fits is False:
+        plan["warnings"].append("device-resident portion exceeds VRAM — reduce context/KV headroom or cache")
+    if ram_ok is False:
+        plan["warnings"].append("pinned host experts exceed available RAM — use disk residency or a smaller artifact")
+    return plan

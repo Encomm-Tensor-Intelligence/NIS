@@ -160,7 +160,9 @@ class LlamaCppAdapter(BackendAdapter):
             "--host", "127.0.0.1", "--port", str(self._port or 0),
             "-c", str(config.context_tokens),
         ]
-        if config.gpu_layers == "max" or int(config.gpu_layers) >= 999:
+        if config.gpu_layers is None:
+            pass  # omit -ngl: llama.cpp auto-fits layers to free VRAM (verified b12631)
+        elif config.gpu_layers == "max" or int(config.gpu_layers) >= 999:
             argv += ["-ngl", "999"]
         else:
             argv += ["-ngl", str(int(config.gpu_layers))]

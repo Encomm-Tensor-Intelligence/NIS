@@ -71,7 +71,7 @@ class InspectResult:
 class RuntimeConfig:
     model_path: str
     context_tokens: int = 8192
-    gpu_layers: int | str = 999            # int or "max"
+    gpu_layers: int | str | None = 999     # int, "max", or None = backend auto-fit
     flash_attn: str = "auto"               # on|off|auto
     kv_k: str = "auto"
     kv_v: str = "auto"

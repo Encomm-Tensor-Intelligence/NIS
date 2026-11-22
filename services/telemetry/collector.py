@@ -62,21 +62,28 @@ class TelemetryCollector:
         self._run_start = time.time()
         for name, unit, src in [
             ("gpu_util", "%", "nvml"),
+            ("gpu_mem_bandwidth_util", "%", "nvml"),
             ("gpu_vram_used_mib", "MiB", "nvml"),
             ("gpu_vram_free_mib", "MiB", "nvml"),
             ("gpu_vram_total_mib", "MiB", "nvml"),
+            ("gpu_shared_mem_used_mib", "MiB", "nvml"),
             ("gpu_temp_c", "C", "nvml"),
             ("gpu_power_w", "W", "nvml"),
             ("gpu_clock_mhz", "MHz", "nvml"),
+            ("pcie_rx_mib_s", "MiB/s", "nvml"),
+            ("pcie_tx_mib_s", "MiB/s", "nvml"),
             ("cpu_util", "%", "psutil"),
             ("ram_used_mib", "MiB", "psutil"),
             ("ram_available_mib", "MiB", "psutil"),
             ("commit_used_mib", "MiB", "psutil"),
+            ("commit_total_mib", "MiB", "psutil"),
+            ("backend_ram_mib", "MiB", "psutil"),
             ("proc_ram_mib", "MiB", "psutil"),
             ("disk_read_mib_s", "MiB/s", "psutil"),
             ("disk_write_mib_s", "MiB/s", "psutil"),
         ]:
             self.signals[name] = Signal(name, unit, src)
+        self._backend_pid: int | None = None
         self._disk_base = psutil.disk_io_counters()
         self._disk_ts = time.time()
 
@@ -107,6 +114,9 @@ class TelemetryCollector:
                 log.warning("telemetry sample failed: %s", e)
             await asyncio.sleep(self.interval)
 
+    def set_backend_pid(self, pid: int | None) -> None:
+        self._backend_pid = pid
+
     def sample(self) -> dict[str, Any]:
         t = time.time()
         nvml = _get_nvml()
@@ -115,10 +125,25 @@ class TelemetryCollector:
                 h = nvml.nvmlDeviceGetHandleByIndex(0)
                 util = nvml.nvmlDeviceGetUtilizationRates(h)
                 self.signals["gpu_util"].push(t, float(util.gpu))
+                self.signals["gpu_mem_bandwidth_util"].push(t, float(util.memory))
                 mem = nvml.nvmlDeviceGetMemoryInfo(h)
                 self.signals["gpu_vram_used_mib"].push(t, mem.used / 1048576)
                 self.signals["gpu_vram_free_mib"].push(t, mem.free / 1048576)
                 self.signals["gpu_vram_total_mib"].push(t, mem.total / 1048576)
+                # WDDM shared GPU memory (bar1-ish view; dedicated-only fallback reported separately)
+                try:
+                    bar1 = nvml.nvmlDeviceGetBAR1MemoryInfo(h)
+                    self.signals["gpu_shared_mem_used_mib"].push(t, bar1.bar1Used / 1048576)
+                except Exception:
+                    self.signals["gpu_shared_mem_used_mib"].mark_unavailable("BAR1 info unsupported")
+                try:
+                    self.signals["pcie_rx_mib_s"].push(
+                        t, nvml.nvmlDeviceGetPcieThroughput(h, nvml.NVML_PCIE_UTIL_RX) / 1024.0)
+                    self.signals["pcie_tx_mib_s"].push(
+                        t, nvml.nvmlDeviceGetPcieThroughput(h, nvml.NVML_PCIE_UTIL_TX) / 1024.0)
+                except Exception:
+                    for n in ("pcie_rx_mib_s", "pcie_tx_mib_s"):
+                        self.signals[n].mark_unavailable("PCIe counters unsupported on this driver/GPU")
                 try:
                     self.signals["gpu_temp_c"].push(t, float(nvml.nvmlDeviceGetTemperature(h, nvml.NVML_TEMPERATURE_GPU)))
                 except Exception:
@@ -150,11 +175,19 @@ class TelemetryCollector:
         self.signals["ram_used_mib"].push(t, (vm.total - vm.available) / 1048576)
         self.signals["ram_available_mib"].push(t, vm.available / 1048576)
         self.signals["commit_used_mib"].push(t, sm.used / 1048576)
+        self.signals["commit_total_mib"].push(t, sm.total / 1048576)
         try:
             rss = self._proc.memory_info().rss
             self.signals["proc_ram_mib"].push(t, rss / 1048576)
         except Exception:
             pass
+        # supervised backend process RSS (llama-server / ninfer-serve)
+        if self._backend_pid:
+            try:
+                bp = psutil.Process(self._backend_pid)
+                self.signals["backend_ram_mib"].push(t, bp.memory_info().rss / 1048576)
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                self.signals["backend_ram_mib"].mark_unavailable("backend process exited")
         try:
             d = psutil.disk_io_counters()
             if d and self._disk_base:

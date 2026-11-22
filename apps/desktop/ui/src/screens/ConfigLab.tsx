@@ -7,6 +7,8 @@ const CTX_CHOICES = [2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144];
 export function ConfigLab({ runtime }: any) {
   const [models, setModels] = useState<any[]>([]);
   const [artifactId, setArtifactId] = useState<string>("");
+  const [backends, setBackends] = useState<any[]>([]);
+  const [backendId, setBackendId] = useState("llama.cpp");
   // pending (what-if) config — never auto-applied
   const [ctx, setCtx] = useState(8192);
   const [promptTokens, setPromptTokens] = useState(1024);
@@ -23,12 +25,18 @@ export function ConfigLab({ runtime }: any) {
   const [applying, setApplying] = useState(false);
   const [applyMsg, setApplyMsg] = useState<string | null>(null);
   const [benchMsg, setBenchMsg] = useState<string | null>(null);
+  const [autoMsg, setAutoMsg] = useState<{ kind: "info" | "warn" | "error"; text: string } | null>(null);
   const debounce = useRef<any>(null);
 
   useEffect(() => {
     api.localModels().then((ms) => {
       setModels(ms);
       if (ms.length && !artifactId) setArtifactId(ms[0].id);
+    }).catch(() => {});
+    api.backends().then((bs: any[]) => {
+      setBackends(bs);
+      const ready = bs.find((b) => b.present && b.status === "READY");
+      if (ready) setBackendId(ready.backend_id);
     }).catch(() => {});
   }, []);
 
@@ -47,6 +55,7 @@ export function ConfigLab({ runtime }: any) {
       try {
         setEst(await api.estimate({
           artifact_id: artifactId,
+          backend_id: backendId,
           context_capacity_tokens: ctx,
           planned_prompt_tokens: promptTokens,
           planned_output_tokens: outputTokens,
@@ -67,21 +76,36 @@ export function ConfigLab({ runtime }: any) {
     try {
       await api.runtimeStop();
       const res = await api.runtimeStart({
-        artifact_id: artifactId, context_tokens: ctx, kv_k: kvK, kv_v: kvV,
+        artifact_id: artifactId, backend_id: backendId, context_tokens: ctx, kv_k: kvK, kv_v: kvV,
         gpu_layers: gpuLayers === 999 ? 999 : gpuLayers, flash_attn: fa,
         cpu_moe: cpuMoe, moe_cache_mib: moeCache,
         moe_cache_cpu_share: cpuShare,
       });
-      setApplyMsg(res.ok ? `Applied & restarted on port ${res.port}` : `Failed: ${res.problems?.join("; ")}`);
+      setApplyMsg(res.ok ? `Applied & restarted on port ${res.port} (${backendId})` : `Failed: ${res.problems?.join("; ")}`);
     } catch (e: any) { setApplyMsg(`Failed: ${e.message}`); }
     finally { setApplying(false); }
+  };
+
+  const autoSelectBackend = async () => {
+    try {
+      const rows = await api.benchmarks(artifactId);
+      const valid = (rows as any[]).filter((r) => !r.error && r.quality_ok && r.decode_tps);
+      if (!valid.length) { setAutoMsg({ kind: "warn", text: "No valid measured benchmarks for this model yet — run Benchmark this config first." }); return; }
+      const byBackend: Record<string, number[]> = {};
+      for (const r of valid) { (byBackend[r.backend_id] ||= []).push(r.decode_tps); }
+      const best = Object.entries(byBackend)
+        .map(([b, v]) => ({ b, med: v.slice().sort()[Math.floor(v.length / 2)] }))
+        .sort((x, y) => y.med - x.med)[0];
+      setBackendId(best.b);
+      setAutoMsg({ kind: "info", text: `Selected ${best.b} — fastest MEASURED median decode (${fmtNum(best.med, 1)} t/s across ${byBackend[best.b].length} runs).` });
+    } catch (e: any) { setAutoMsg({ kind: "error", text: e.message }); }
   };
 
   const runCalibration = async () => {
     setBenchMsg("running benchmark (loads model)…");
     try {
       const { benchmark_id } = await api.startBenchmark({
-        artifact_id: artifactId, context_tokens: ctx, repeats: 2,
+        artifact_id: artifactId, backend_id: backendId, context_tokens: ctx, repeats: 2,
         workloads: [
           { prompt_tokens: 1024, output_tokens: 256 },
           { prompt_tokens: Math.min(4096, Math.floor(ctx / 2)), output_tokens: 128 },
@@ -121,6 +145,16 @@ export function ConfigLab({ runtime }: any) {
             <select value={artifactId} onChange={(e) => setArtifactId(e.target.value)}>
               {models.map((m) => <option key={m.id} value={m.id}>{m.file_name}{m.is_moe ? " · MoE" : ""}</option>)}
             </select>
+          </Row>
+          <Row k="Backend">
+            <select value={backendId} onChange={(e) => setBackendId(e.target.value)}>
+              {backends.filter((b) => b.present).map((b) => (
+                <option key={b.backend_id} value={b.backend_id} disabled={b.status !== "READY"}>
+                  {b.backend_id}{b.status !== "READY" ? ` (${b.status})` : b.version ? ` ${b.version}` : ""}
+                </option>
+              ))}
+            </select>
+            <span className="muted small">{backends.find((b) => b.backend_id === backendId)?.notes?.[0]}</span>
           </Row>
           <Row k="Context capacity">
             <select value={ctx} onChange={(e) => setCtx(+e.target.value)}>
@@ -174,7 +208,9 @@ export function ConfigLab({ runtime }: any) {
               {applying ? "Restarting…" : differs ? "Apply & Restart" : "Applied ✓"}
             </Btn>
             <Btn onClick={runCalibration} disabled={!artifactId}>Benchmark this config</Btn>
+            <Btn onClick={autoSelectBackend} disabled={!artifactId} title="pick the fastest MEASURED backend for this model from benchmark history">Auto select fastest backend</Btn>
           </div>
+          {autoMsg && <Banner kind={autoMsg.kind}>{autoMsg.text}</Banner>}
           {applyMsg && <Banner kind={applyMsg.startsWith("Applied") ? "info" : "error"}>{applyMsg}</Banner>}
           {benchMsg && <Banner kind="info">{benchMsg}</Banner>}
         </div>
@@ -211,6 +247,24 @@ export function ConfigLab({ runtime }: any) {
           </div>
           {est?.warnings?.length > 0 && (
             <Banner kind="warn">{est.warnings.map((w: string, i: number) => <div key={i}>⚠ {w}</div>)}</Banner>
+          )}
+          {est?.placement_recommendation?.recommendation && (
+            <div className="card inset">
+              <h3>Hybrid placement recommendation (Phase D)</h3>
+              <Row k="Recommended config">
+                <code className="mono small">{JSON.stringify(est.placement_recommendation.recommendation.config)}</code>
+              </Row>
+              <Row k="Feasibility at recommended"><StatusPill status="FITS_PREDICTED" /></Row>
+              <Row k="VRAM at recommended">{fmtNum(est.placement_recommendation.recommendation.plan?.components?.vram_total_with_reserve_mib, 0)} MiB</Row>
+              <Row k="Provenance"><span className="muted">{est.placement_recommendation.recommendation.provenance}</span></Row>
+              <Btn onClick={() => {
+                const c = est.placement_recommendation.recommendation.config;
+                setCtx(c.context_tokens); setCpuMoe(!!c.cpu_moe);
+                setMoeCache(c.moe_cache_mib || 0);
+                setGpuLayers(c.gpu_layers ?? 999);
+                setKvK(c.kv_k || "auto"); setKvV(c.kv_v || "auto");
+              }}>Load into pending preview</Btn>
+            </div>
           )}
           {est?.can_run === null && (
             <Banner kind="info">Feasibility unknown (no hardware scan or no metadata). No numbers are invented.</Banner>

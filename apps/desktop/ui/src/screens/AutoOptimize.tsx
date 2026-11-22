@@ -10,11 +10,21 @@ export function AutoOptimize({ runtime, onNavigate }: any) {
   const [status, setStatus] = useState<any>(null);
   const [err, setErr] = useState<string | null>(null);
   const pollRef = useRef<any>(null);
+  // backend competition state (Phase C)
+  const [backends, setBackends] = useState<any[]>([]);
+  const [compBackends, setCompBackends] = useState<string[]>(["llama.cpp"]);
+  const [compJob, setCompJob] = useState<string | null>(null);
+  const [compStatus, setCompStatus] = useState<any>(null);
 
   useEffect(() => {
     api.localModels().then((ms) => {
       setModels(ms);
       if (ms.length && !artifactId) setArtifactId(ms[0].id);
+    }).catch(() => {});
+    api.backends().then((bs: any[]) => {
+      const ready = bs.filter((b) => b.present && b.status === "READY").map((b) => b.backend_id);
+      setBackends(bs);
+      if (ready.length) setCompBackends(ready);
     }).catch(() => {});
   }, []);
 
@@ -30,6 +40,33 @@ export function AutoOptimize({ runtime, onNavigate }: any) {
     pollRef.current = poll;
     return () => clearInterval(poll);
   }, [jobId]);
+
+  useEffect(() => {
+    if (!compJob) return;
+    const poll = setInterval(async () => {
+      try {
+        const st = await api.competitionStatus(compJob);
+        setCompStatus(st);
+        if (st.status === "done" || st.status === "error") clearInterval(poll);
+      } catch { /* transient */ }
+    }, 2000);
+    return () => clearInterval(poll);
+  }, [compJob]);
+
+  const runCompetition = async () => {
+    setErr(null); setCompStatus(null);
+    try {
+      const r = await api.startCompetition({
+        artifact_id: artifactId, backends: compBackends, contexts: [4096, 8192],
+        repeats: 2,
+        per_backend_config: {
+          "llama.cpp": { gpu_layers: 999, cpu_moe: true, moe_cache_mib: 512, moe_cache_cpu_share: 0.5, flash_attn: "on", kv_k: "q8_0", kv_v: "q8_0" },
+          "ninfer": { cpu_moe: true, moe_cache_mib: 1024, kv_k: "auto" },
+        },
+      });
+      setCompJob(r.competition_id);
+    } catch (e: any) { setErr(e.message); }
+  };
 
   const start = async () => {
     setErr(null); setStatus(null);
@@ -117,6 +154,78 @@ export function AutoOptimize({ runtime, onNavigate }: any) {
           <pre className="logs">{events.map((e: any) => JSON.stringify(e)).join("\n")}</pre>
         </div>
       )}
+
+      <div className="card">
+        <h2>Backend competition <span className="muted h-sub">standardized uncached trials per backend; quality-gated verdicts</span></h2>
+        <Row k="Model">
+          <select value={artifactId} onChange={(e) => setArtifactId(e.target.value)}>
+            {models.map((m) => <option key={m.id} value={m.id}>{m.file_name}{m.is_moe ? " · MoE" : ""}</option>)}
+          </select>
+        </Row>
+        <Row k="Backends">
+          {backends.filter((b) => b.present).map((b) => (
+            <label key={b.backend_id} style={{ marginRight: 12 }}>
+              <input type="checkbox" checked={compBackends.includes(b.backend_id)}
+                     onChange={(e) => setCompBackends(e.target.checked
+                       ? [...compBackends, b.backend_id]
+                       : compBackends.filter((x) => x !== b.backend_id))} />
+              {" "}{b.backend_id}{b.status !== "READY" ? ` (${b.status})` : ""}
+            </label>
+          ))}
+        </Row>
+        <Row k="Note"><span className="muted">contexts 4K→8K; 16K+ only after verified memory feasibility; quant comparisons carry the artifact label</span></Row>
+        <div style={{ marginTop: 10 }}>
+          <Btn kind="primary" onClick={runCompetition} disabled={!artifactId || !compBackends.length || (!!compJob && compStatus?.status === "running")}>
+            {compJob && compStatus?.status === "running" ? "Competition running…" : "Run backend competition"}
+          </Btn>
+        </div>
+        {compStatus?.result && (() => {
+          const r = compStatus.result;
+          const vd: any = r.verdicts || {};
+          return (
+            <>
+              <table className="tbl" style={{ marginTop: 10 }}>
+                <thead><tr><th>Backend</th><th>Verdict</th><th>Decode (median)</th><th>Prefill (median)</th><th>TTFT (median)</th><th>Contexts</th><th>Runs</th></tr></thead>
+                <tbody>
+                  {Object.entries(vd).map(([b, v]: any) => (
+                    <tr key={b}>
+                      <td>{b}</td>
+                      <td><StatusPill status={v.status === "valid" ? "READY" : "INCOMPATIBLE"} /> {v.status !== "valid" ? <span className="muted small">{v.reason}</span> : null}</td>
+                      <td>{v.decode_tps_median ? fmtNum(v.decode_tps_median, 1) : "—"}</td>
+                      <td>{v.prefill_tps_median ? fmtNum(v.prefill_tps_median, 0) : "—"}</td>
+                      <td>{v.ttft_ms_median ? fmtNum(v.ttft_ms_median, 0) : "—"} ms</td>
+                      <td className="mono small">{(v.contexts_valid || []).join(", ") || "—"}</td>
+                      <td>{v.repeats ?? 0}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <details style={{ marginTop: 8 }}>
+                <summary className="muted">per-context rows ({r.rows?.length || 0})</summary>
+                <table className="tbl">
+                  <thead><tr><th>Backend</th><th>Ctx</th><th>Workload</th><th>Decode</th><th>Prefill</th><th>Cache n</th><th>Peak VRAM</th><th>Status</th></tr></thead>
+                  <tbody>
+                    {(r.rows || []).map((row: any, i: number) => (
+                      <tr key={i}>
+                        <td>{row.backend_id}</td>
+                        <td>{row.ctx || "—"}</td>
+                        <td className="mono small">{row.prompt_tokens ? `${row.prompt_tokens}→${row.output_tokens}` : "—"}</td>
+                        <td>{row.decode_tps ? fmtNum(row.decode_tps, 1) : <span className="muted">{row.error ? "error" : "—"}</span>}</td>
+                        <td>{row.prefill_tps ? fmtNum(row.prefill_tps, 0) : "—"}</td>
+                        <td>{row.cache_n ?? "—"}</td>
+                        <td>{row.peak_vram_mib ? fmtNum(row.peak_vram_mib, 0) : "—"} MiB</td>
+                        <td>{row.quality_ok === false ? <StatusPill status="INCOMPATIBLE" /> : row.error ? <StatusPill status="UNKNOWN" /> : <StatusPill status="ok" />}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </details>
+            </>
+          );
+        })()}
+        {compStatus?.status === "running" && <Banner kind="info">Standardized trials in progress — the runtime is being switched between backends; chat is unavailable until it finishes.</Banner>}
+        {compStatus?.status === "error" && <Banner kind="error">{compStatus.error}</Banner>}
+      </div>
     </div>
   );
 }

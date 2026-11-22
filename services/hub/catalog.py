@@ -85,10 +85,14 @@ class Catalog:
                 entry["quant"] = _quant_from_name(s.rfilename)
                 entry["is_split"] = "-of-" in s.rfilename
                 gguf_files.append(entry)
+            elif s.rfilename.lower().endswith(".ninfer"):
+                other_files.append({**entry, "kind": "ninfer"})
             elif s.rfilename.lower().endswith((".mmproj",)) or "mmproj" in s.rfilename.lower():
                 other_files.append({**entry, "kind": "mmproj"})
             elif s.rfilename.lower().endswith((".json", ".txt", ".md")):
                 other_files.append({**entry, "kind": "aux"})
+            else:
+                other_files.append({**entry, "kind": "file"})
         return {
             "repo_id": info.id,
             "sha": info.sha,

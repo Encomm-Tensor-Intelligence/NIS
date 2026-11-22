@@ -17,20 +17,21 @@ log = logging.getLogger("nis.optimizer")
 
 
 def candidate_grid(is_moe: bool, has_moe_flags: bool, vram_free_mib: int | None) -> list[dict[str, Any]]:
-    """Coarse, safe candidates. gpu_layers full-offload first; CPU-moe variants only for MoE."""
+    """Coarse, safe candidates informed by Phase A forensics: auto-fit (no -ngl)
+    measured fastest for CPU-MoE models; dense-layer residency dominates."""
     cands: list[dict[str, Any]] = [
+        {"gpu_layers": None, "kv_k": "auto", "kv_v": "auto", "flash_attn": "auto"},  # auto-fit
         {"gpu_layers": 999, "kv_k": "auto", "kv_v": "auto", "flash_attn": "auto"},
-        {"gpu_layers": 999, "kv_k": "q8_0", "kv_v": "q8_0", "flash_attn": "on"},
     ]
     if is_moe and has_moe_flags:
-        if vram_free_mib and vram_free_mib > 2048:
-            cands.append({"gpu_layers": 999, "kv_k": "q8_0", "kv_v": "q8_0", "flash_attn": "on",
-                          "cpu_moe": True, "moe_cache_mib": 1024, "moe_cache_cpu_share": 0.0})
-            cands.append({"gpu_layers": 999, "kv_k": "q8_0", "kv_v": "q8_0", "flash_attn": "on",
+        # Phase A evidence: bigger cache hurt when it steals dense-layer VRAM; keep 512
+        cands.append({"gpu_layers": None, "kv_k": "q8_0", "kv_v": "q8_0", "flash_attn": "on",
+                      "cpu_moe": True, "moe_cache_mib": 512, "moe_cache_cpu_share": 0.5})
+        if vram_free_mib and vram_free_mib > 4096:
+            cands.append({"gpu_layers": None, "kv_k": "q8_0", "kv_v": "q8_0", "flash_attn": "on",
                           "cpu_moe": True, "moe_cache_mib": 2048, "moe_cache_cpu_share": 0.5})
-        else:
-            cands.append({"gpu_layers": 999, "kv_k": "q8_0", "kv_v": "q8_0", "flash_attn": "on",
-                          "cpu_moe": True, "moe_cache_mib": 512, "moe_cache_cpu_share": 0.5})
+    else:
+        cands.append({"gpu_layers": 999, "kv_k": "q8_0", "kv_v": "q8_0", "flash_attn": "on"})
     return cands
 
 

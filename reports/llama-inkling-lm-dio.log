@@ -1,0 +1,15 @@
+0.00.191.380 I srv  llama_server: initializing ...
+0.00.191.396 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.192.579 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.200.934 I srv    load_model: loading model 'models/Inkling-2-Mini-GGUF/Inkling-2-Mini-IQ4_NL.gguf'
+0.00.939.246 W common_fit_params: failed to fit params to free device memory: n_gpu_layers already set by user to 14, abort
+0.01.324.810 W load: special_eos_id is not in special_eog_ids - the tokenizer config may be incorrect
+2.28.842.415 E ggml_backend_cuda_buffer_type_alloc_buffer: allocating 7616.94 MiB on device 0: cudaMalloc failed: out of memory
+2.28.863.739 E ggml_gallocr_reserve_n_impl: failed to allocate CUDA0 buffer of size 7986940672
+2.28.863.749 E graph_reserve: failed to allocate compute buffers
+2.28.934.277 E llama_init_from_model: failed to initialize the context: failed to allocate compute pp buffers
+2.28.935.331 E cmn  common_init_: failed to create context with model 'models/Inkling-2-Mini-GGUF/Inkling-2-Mini-IQ4_NL.gguf'
+2.28.935.338 E cmn  common_init_: failed to create context with model 'models/Inkling-2-Mini-GGUF/Inkling-2-Mini-IQ4_NL.gguf'
+2.28.935.350 E srv    load_model: failed to create_context with model 'models/Inkling-2-Mini-GGUF/Inkling-2-Mini-IQ4_NL.gguf'
+2.28.935.357 I srv    operator(): operator(): cleaning up before exit...
+2.28.964.409 E srv  server_run_i: exiting due to model loading error

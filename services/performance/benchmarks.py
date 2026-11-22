@@ -22,13 +22,13 @@ MARKER_WORDS = """algebra fortress lantern migrate obsidian harbor velvet cactus
 copper meadow thistle quartz zephyr marble beacon grove summit cascade fossil amber prairie""".split()
 
 
-def build_prompt(approx_tokens: int) -> str:
-    """Varied-word prompt that undershoots the requested token count (~1.4 tok/word
-    measured for this vocabulary; undershoot beats overshooting the context)."""
+def build_prompt(approx_tokens: int, salt: int = 0) -> str:
+    """Varied-word prompt that undershoots the requested token count (~1.45 tok/word
+    measured for this vocabulary; undershoot beats overshooting the context).
+    Distinct salts produce genuinely uncached prefill across trials (Phase A/C)."""
     n_words = max(int(approx_tokens / 1.45), 8)
-    rnd = random.Random(1234 + approx_tokens)
-    words = [rnd.choice(MARKER_WORDS) for _ in range(n_words)]
-    return " ".join(words)
+    rnd = random.Random(90210 + salt * 7919 + approx_tokens)
+    return " ".join(rnd.choice(MARKER_WORDS) for _ in range(n_words))
 
 
 class BenchmarkRunner:
@@ -47,9 +47,9 @@ class BenchmarkRunner:
         return None
 
     async def one_run(self, port: int, prompt_tokens: int, output_tokens: int,
-                      timeout_s: float = 600) -> dict[str, Any]:
+                      timeout_s: float = 600, salt: int = 0) -> dict[str, Any]:
         base = f"http://127.0.0.1:{port}"
-        prompt = build_prompt(prompt_tokens)
+        prompt = build_prompt(prompt_tokens, salt=salt)
         body = {
             "model": "bench", "prompt": prompt, "max_tokens": output_tokens,
             "temperature": 0.0, "stream": True, "stream_options": {"include_usage": True},
@@ -132,7 +132,7 @@ class BenchmarkRunner:
         total = len(workloads) * (repeats + 1)  # +1 warmup
         done = 0
         for w in workloads:
-            warm = await self.one_run(port, w["prompt_tokens"], w["output_tokens"])
+            warm = await self.one_run(port, w["prompt_tokens"], w["output_tokens"], salt=0)
             done += 1
             if progress_cb:
                 await progress_cb({"stage": "warmup", "workload": w, "done": done, "total": total})
@@ -140,8 +140,9 @@ class BenchmarkRunner:
                 results.append({**w, "error": warm["error"]})
                 continue
             trials = []
-            for _ in range(repeats):
-                r = await self.one_run(port, w["prompt_tokens"], w["output_tokens"])
+            for rep in range(repeats):
+                r = await self.one_run(port, w["prompt_tokens"], w["output_tokens"],
+                                       salt=rep + 1)
                 done += 1
                 if progress_cb:
                     await progress_cb({"stage": "trial", "workload": w, "done": done, "total": total})
@@ -170,9 +171,10 @@ class BenchmarkRunner:
             results.append(agg)
         return results
 
-    async def prompt_only_prefill(self, port: int, prompt_tokens: int, timeout_s: float = 300) -> dict[str, Any]:
+    async def prompt_only_prefill(self, port: int, prompt_tokens: int, timeout_s: float = 300,
+                                  salt: int = 100) -> dict[str, Any]:
         """Prefill measurement via max_tokens=1 (or echo) to isolate prefill cost."""
-        prompt = build_prompt(prompt_tokens)
+        prompt = build_prompt(prompt_tokens, salt=salt)
         body = {"model": "bench", "prompt": prompt, "max_tokens": 1, "temperature": 0.0, "stream": False}
         t0 = time.perf_counter()
         async with httpx.AsyncClient(timeout=httpx.Timeout(connect=10, read=timeout_s, write=10, pool=10)) as client:

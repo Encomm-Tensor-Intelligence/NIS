@@ -1,0 +1,31 @@
+0.00.027.309 I srv  llama_server: initializing ...
+0.01.908.131 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.01.916.663 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.01.931.625 I srv    load_model: loading model 'models/Inkling-2-Mini-GGUF/Inkling-2-Mini-IQ4_NL.gguf'
+0.02.812.840 W common_fit_params: failed to fit params to free device memory: model_params::tensor_buft_overrides already set by user, abort
+0.03.214.306 W load: special_eos_id is not in special_eog_ids - the tokenizer config may be incorrect
+0.03.258.530 W llama_model_loader: tensor overrides to CPU are used with mmap enabled - consider using --load-mode none for better performance
+1.10.772.999 W impl: MoE cache budget is too small for 4 layers, they are not cached
+1.11.393.698 I cmn          init: llama threadpool init, n_threads = 8
+1.55.649.219 I srv    load_model: initializing, n_slots = 4, n_ctx_slot = 4096, kv_unified = 'true'
+1.55.657.617 W srv          init: chat template supports preserving reasoning, it is enabled by default (may use more tokens, disable via --no-reasoning-preserve)
+1.55.657.679 I srv  server_run_i: model loaded
+1.55.657.684 I srv  server_on_li: listening on http://127.0.0.1:18811
+1.56.170.841 I slot       select: id  0 | task -1 | selected slot by LRU, n_tokens = 0, t_last = -1
+1.56.171.060 I slot launch_slot_: id  0 | task 0 | processing task, is_child = 0
+3.17.980.821 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =    319, progress = 0.99, t =  81.80 s / 3.90 tokens per second
+3.34.391.971 I slot print_timing: id  0 | task 0 | prompt eval time =   85053.30 ms /   323 tokens (  263.32 ms per token,     3.80 tokens per second)
+3.34.391.978 I slot print_timing: id  0 | task 0 |        eval time =   13167.56 ms /    48 tokens (  280.16 ms per token,     3.57 tokens per second)
+3.34.391.980 I slot print_timing: id  0 | task 0 |       total time =   98220.86 ms /   371 tokens
+3.34.391.981 I slot print_timing: id  0 | task 0 |    graphs reused =         46
+3.34.391.982 I slot print_timing: id  0 | task 0 |   graph reallocs =          0    /     0        (same size) / (changed size)
+3.34.435.951 I slot      release: id  0 | task 0 | stop processing: n_tokens = 370, truncated = 0
+3.35.935.012 I slot       select: id  1 | task -1 | selected slot by LRU, n_tokens = 0, t_last = -1
+3.35.935.053 I slot launch_slot_: id  1 | task 50 | processing task, is_child = 0
+3.44.378.769 I slot print_timing: id  1 | task 50 | prompt processing, n_tokens =    332, progress = 0.99, t =   8.39 s / 39.57 tokens per second
+3.55.831.919 I slot print_timing: id  1 | task 50 | prompt eval time =    8898.27 ms /   336 tokens (   26.48 ms per token,    37.76 tokens per second)
+3.55.831.929 I slot print_timing: id  1 | task 50 |        eval time =   10944.77 ms /    48 tokens (  232.87 ms per token,     4.29 tokens per second)
+3.55.831.931 I slot print_timing: id  1 | task 50 |       total time =   19843.05 ms /   384 tokens
+3.55.831.933 I slot print_timing: id  1 | task 50 |    graphs reused =         92
+3.55.831.935 I slot print_timing: id  1 | task 50 |   graph reallocs =          0    /     0        (same size) / (changed size)
+3.55.831.984 I slot      release: id  1 | task 50 | stop processing: n_tokens = 383, truncated = 0

@@ -23,10 +23,32 @@
   - Speculative: `--spec-draft-*`, `-cmoed/--cpu-moe-draft`, `--spec-draft-ngl`
 - `llama-bench.exe` also ships in the same package (usable for calibration evidence).
 
-### ninfer-all — SECONDARY BACKEND (evaluation required before enablement)
-- Repo exists (fork of Don-Chad/ninfer-3090), Apache-2.0, Windows portable packages with CUDA 12.9/13.4 backends.
-- Supports Inkling 2 Mini, exposes OpenAI/Anthropic/llama.cpp-compatible APIs.
-- **No release assets were listed in the default page snapshot** — adapter stays DISABLED until a real Windows build is downloaded, probed (`ninfer-serve --version/--help`) and validated end-to-end. Fail-closed per spec B1.
+### ninfer-all — SECONDARY BACKEND (installed + probed 2026-11-22, Phase 8)
+- Release **2026-11-22.5** (commit `719119a271ed`), Windows x64 CUDA 13.4 sm75-89 package, 2-part 7z.
+- SHA256 verified against upstream `SHA256SUMS` manifest before extraction; extraction via standalone 7zr 26.04.
+- `ninfer-serve --version` → `2026-11-22.5+719119a`; 18 flags verified from live `--help`.
+- **Artifact format: `.ninfer` v3 ONLY** — GGUF is never executed directly (explicit conversion recipes only).
+  Inkling artifact: `WaveCut/Inkling-2-Mini-UD-IQ4_XS-NInfer-v3` (16,494,910,976 bytes), sha256
+  `a4a1bbfb…` verified through the NIS download manager.
+- Positional contract: `ninfer-serve <model.ninfer> [options]` — artifact FIRST (adapter fixed after
+  observed "unknown argument" rejection).
+- Verified live launch on RTX 3070: `--expert-residency host --expert-host-mib 6144 --host-kv-mib 1024
+  --max-context 4096` → serving, coherent output, KV mxfp8 (artifact-specified).
+- Measured constraints: `--expert-cache-mib 1024` FAILS on 8 GiB after 9.78 GiB device weights (precise
+  backend diagnostic: "cache needs 1069885440 device bytes, but only 468189184 remain") → use `auto`.
+  Default host KV 8192 MiB + full 13.1 GiB pinning = host OOM (`bad allocation`) on this machine's
+  ~13.2 GiB free commit → commit-safe budgets required.
+- Measurement convention: backend decode counters include DSpark drafted/verified tokens; client-delivered
+  cadence is lower (~1 s/token observed). Both reported with provenance.
+
+### Project Maya — BLOCKED WITH EVIDENCE (Phase 8 verification)
+- v1.1.74 exists (published 2026-11-22) and adds Windows Inkling 2 Mini support per release notes —
+  but **the release ships zero binary assets** (verified via GitHub API `assets: []`).
+- Source build path requires CUDA toolkit + MSVC + CMake (20–40 min build); this machine has neither
+  `nvcc` nor `cl.exe` (probed). Integration therefore BLOCKED with recorded evidence, not silently disabled.
+- When binaries appear (or a toolchain is installed), `/api/backends` remains the single discovery surface;
+  the adapter contract (services/backends/base.py) is ready for a MayaAdapter.
+
 
 ### Inkling 2 Mini (Phase 6 target model)
 - Real HF blog post exists (Thinking Machines Lab). MoE looped transformer: ~26B total / ~3B active,

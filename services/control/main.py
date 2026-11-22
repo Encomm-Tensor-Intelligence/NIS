@@ -11,6 +11,8 @@ import hashlib
 import json
 import logging
 import os
+import subprocess
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -24,16 +26,19 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from ..backends.llamacpp import LlamaCppAdapter
+from ..backends.ninfer import NInferAdapter
 from ..backends.base import RuntimeConfig, CompatStatus
+from ..backends.registry import ReleaseInstaller, BACKEND_CATALOG
 from ..control.db import DB, now_iso
 from ..control.runtime import RuntimeManager
 from ..hardware.profiler import scan as hw_scan
 from ..hub.catalog import Catalog
 from ..hub.downloads import DownloadManager
 from ..models.gguf import read_metadata, architecture_summary, expert_memory_split, GgufError
-from ..performance.memory_plan import memory_plan
+from ..performance.memory_plan import memory_plan, recommend_placement
 from ..performance.predictor import predict
 from ..performance.benchmarks import BenchmarkRunner
+from ..performance.competition import CompetitionRunner
 from ..optimizer.tuner import AutoTuner
 from ..telemetry.collector import TelemetryCollector
 
@@ -75,6 +80,8 @@ _state: dict[str, Any] = {
     "optimize_events": {},   # id -> last event
     "bench_jobs": {},        # id -> asyncio.Task
     "bench_progress": {},    # id -> dict
+    "backend_installs": {},  # id -> progress dict
+    "installers": {},        # backend_id -> info
 }
 
 
@@ -88,6 +95,16 @@ def get_adapter() -> LlamaCppAdapter:
 
 runtime = RuntimeManager(None)  # adapter set at startup probe
 runner = BenchmarkRunner(None, telemetry, db)
+
+
+def sync_backend_pid() -> None:
+    """Feed the supervised backend's PID to the telemetry sampler (Phase F)."""
+    try:
+        h = runtime.adapter.health() if runtime.adapter else {}
+        pid = h.get("pid")
+        telemetry.set_backend_pid(pid if (pid and runtime.state == "ready") else None)
+    except Exception:
+        pass
 
 
 @app.on_event("startup")
@@ -119,6 +136,7 @@ async def shutdown() -> None:
 # --------------------------------------------------------------------------
 class StartRequest(BaseModel):
     artifact_id: str
+    backend_id: str = "llama.cpp"
     context_tokens: int = 8192
     gpu_layers: int = 999
     flash_attn: str = "auto"
@@ -157,6 +175,7 @@ class DownloadRequest(BaseModel):
 
 class BenchmarkRequest(BaseModel):
     artifact_id: str
+    backend_id: str = "llama.cpp"
     config: dict[str, Any] = Field(default_factory=dict)
     workloads: list[dict[str, int]] = Field(default_factory=lambda: [
         {"prompt_tokens": 1024, "output_tokens": 256},
@@ -214,20 +233,105 @@ async def scan_hardware() -> dict[str, Any]:
 
 @app.get("/api/backends")
 async def backends() -> list[dict[str, Any]]:
+    out = []
     a = runtime.adapter
     if a is None:
-        return [{"backend_id": "llama.cpp", "present": False, "reason": f"executable not found: {BACKEND_EXE}"}]
-    m = a.manifest
-    return [{
-        "backend_id": "llama.cpp", "present": True,
-        "version": m.executable_version, "build": m.build, "commit": m.commit,
-        "executable": BACKEND_EXE, "sha256": m.executable_sha256,
-        "formats": m.formats, "modalities": m.modalities,
-        "verified_flags": m.verified_flags,
-        "tuning_dimensions": [d.__dict__ for d in a.tuning_dimensions()],
-        "notes": m.notes,
-        "status": "READY",
-    }]
+        out.append({"backend_id": "llama.cpp", "present": False,
+                    "reason": f"executable not found: {BACKEND_EXE}", "status": "MISSING"})
+    else:
+        m = a.manifest
+        out.append({
+            "backend_id": "llama.cpp", "present": True, "active": runtime.adapter is a,
+            "version": m.executable_version, "build": m.build, "commit": m.commit,
+            "executable": BACKEND_EXE, "sha256": m.executable_sha256,
+            "formats": m.formats, "modalities": m.modalities,
+            "verified_flags": m.verified_flags,
+            "tuning_dimensions": [d.__dict__ for d in a.tuning_dimensions()],
+            "notes": m.notes, "status": "READY",
+        })
+    # ninfer: discovered from the backend store if installed
+    ninfer_exes = sorted((ROOT / "backend_store" / "ninfer").glob("*/pkg/*/ninfer-serve.exe"))
+    if ninfer_exes:
+        exe = str(ninfer_exes[-1])
+        try:
+            na = NInferAdapter(exe)
+            manifest = await na.probe()
+            out.append({
+                "backend_id": "ninfer", "present": True, "active": runtime.adapter is na,
+                "version": manifest.executable_version,
+                "executable": exe, "sha256": manifest.executable_sha256,
+                "formats": manifest.formats, "modalities": manifest.modalities,
+                "verified_flags": manifest.verified_flags,
+                "verified_flag_count": len(manifest.verified_flags),
+                "tuning_dimensions": [d.__dict__ for d in na.tuning_dimensions()],
+                "notes": manifest.notes, "status": "READY",
+            })
+        except Exception as e:
+            out.append({"backend_id": "ninfer", "present": True, "status": "PROBE_FAILED",
+                        "executable": exe, "reason": str(e)[:200]})
+    else:
+        out.append({"backend_id": "ninfer", "present": False, "status": "NOT_INSTALLED",
+                    "install": "POST /api/backends/ninfer/install",
+                    "upstream": "github.com/iamwavecut/ninfer-all (Windows CUDA packages)"})
+    # maya: evidence-carrying status
+    maya = BACKEND_CATALOG["maya"]
+    out.append({"backend_id": "maya", "present": False, "status": "BLOCKED_VERIFIED",
+                "upstream": f"github.com/{maya['repo']}",
+                "reason": "v1.1.74 ships zero release assets (verified via GitHub API 2026-11-22); "
+                          "source build requires CUDA toolkit + MSVC — neither present on this machine",
+                "evidence": ["api.github.com releases: assets=[] for v1.1.74",
+                             "local probe: no nvcc, no cl.exe"]})
+    return out
+
+
+class InstallRequest(BaseModel):
+    asset_substr: str = "cuda13.4-sm75-80-86-89"
+
+
+@app.post("/api/backends/{backend_id}/install")
+async def install_backend(backend_id: str, req: InstallRequest | None = None) -> dict[str, Any]:
+    """Discover newest upstream release, download with SHA256 verification, extract."""
+    if backend_id not in BACKEND_CATALOG:
+        raise HTTPException(404, f"unknown backend {backend_id}")
+    cat = BACKEND_CATALOG[backend_id]
+    inst_id = uuid.uuid4().hex[:10]
+    prog = {"id": inst_id, "backend_id": backend_id, "status": "starting", "events": []}
+    _state["backend_installs"][inst_id] = prog
+
+    def cb(e: dict) -> None:
+        prog["events"].append({**e, "ts": time.time()})
+        prog["status"] = "running"
+
+    async def task():
+        try:
+            installer = ReleaseInstaller(progress_cb=cb)
+            substr = (req.asset_substr if req else None) or {
+                "ninfer": "cuda13.4-sm75-80-86-89"}.get(backend_id, "")
+            dl = await installer.download_release(cat["repo"], backend_id, substr)
+            prog["download"] = {"tag": dl["tag"], "verified": dl["verified"], "parts": dl["parts"]}
+            first = dl["dir"] / dl["parts"][0]
+            out_dir = dl["dir"] / "pkg"
+            files = await asyncio.to_thread(installer.extract_multivolume, dl["dir"], first.name, out_dir)
+            exes = [f for f in files if f.endswith(".exe")]
+            prog.update({"status": "done", "extracted_count": len(files),
+                         "executables": exes[:12]})
+            db.set_json(f"backend_install_{backend_id}",
+                        {"tag": dl["tag"], "exe_dir": str(out_dir), "verified": dl["verified"],
+                         "installed_at": now_iso()})
+        except Exception as e:
+            prog.update({"status": "error", "error": str(e)[:400]})
+
+    asyncio.get_event_loop().create_task(task())
+    return {"install_id": inst_id, "status": "started",
+            "note": "download verified via upstream SHA256SUMS before extraction"}
+
+
+@app.get("/api/backends/install/{install_id}")
+async def install_status(install_id: str) -> dict[str, Any]:
+    prog = _state["backend_installs"].get(install_id)
+    if not prog:
+        raise HTTPException(404, "unknown install job")
+    return prog
 
 
 # --------------------------------------------------------------------------
@@ -361,9 +465,11 @@ async def start_download(req: DownloadRequest) -> dict[str, Any]:
     detail = catalog.model_detail(req.repo_id, req.revision)
     if "error" in detail:
         raise HTTPException(400, detail["error"])
-    match = [f for f in detail["gguf_files"] if f["name"] == req.file_name]
+    all_files = ([{**f, "kind": "gguf"} for f in detail["gguf_files"]] +
+                 [{**f, "kind": "artifact"} for f in detail.get("other_files", [])])
+    match = [f for f in all_files if f["name"] == req.file_name]
     if not match:
-        raise HTTPException(404, f"file {req.file_name} not in repo; gguf files: {[f['name'] for f in detail['gguf_files']][:20]}")
+        raise HTTPException(404, f"file {req.file_name} not in repo; files: {[f['name'] for f in all_files][:20]}")
     expected = req.expected_size or match[0]["size"]
     url = catalog.download_url(req.repo_id, req.file_name, req.revision)
     job_id = uuid.uuid4().hex[:12]
@@ -406,9 +512,9 @@ async def cancel_download(job_id: str) -> dict[str, Any]:
 
 
 async def _on_download_finished(job) -> None:
-    if job.kind == "gguf":
+    if job.kind in ("gguf", "ninfer"):
         aid = register_artifact(job.dest_path, source="download", repo_id=job.repo_id,
-                                revision=job.revision, sha256=job.sha256_expected)
+                                revision=job.revision, sha256=job.sha256_expected, kind=job.kind)
         job.artifact_id = aid
 
 
@@ -418,9 +524,27 @@ downloads.on_finished = _on_download_finished
 # --------------------------------------------------------------------------
 # Runtime
 # --------------------------------------------------------------------------
+def resolve_adapter(backend_id: str) -> Any:
+    """Resolve an adapter by backend id; fail-closed with precise reasons."""
+    if backend_id in ("llama.cpp", "llamacpp"):
+        return get_adapter()
+    if backend_id == "ninfer":
+        exes = sorted((ROOT / "backend_store" / "ninfer").glob("*/pkg/*/ninfer-serve.exe"))
+        if not exes:
+            raise HTTPException(409, "ninfer not installed — POST /api/backends/ninfer/install first")
+        return NInferAdapter(str(exes[-1]))
+    if backend_id == "maya":
+        raise HTTPException(409, "maya is BLOCKED on this machine: v1.1.74 ships no binaries and "
+                                 "no CUDA toolkit/MSVC is installed (see /api/backends evidence)")
+    raise HTTPException(404, f"unknown backend {backend_id}")
+
+
 @app.post("/api/runtime/start")
 async def runtime_start(req: StartRequest) -> dict[str, Any]:
     art = get_artifact(req.artifact_id)
+    adapter = resolve_adapter(req.backend_id)
+    runtime.adapter = adapter
+    runner.adapter = adapter
     cfg = RuntimeConfig(
         model_path=art["local_path"], context_tokens=req.context_tokens,
         gpu_layers=req.gpu_layers, flash_attn=req.flash_attn, kv_k=req.kv_k, kv_v=req.kv_v,
@@ -429,6 +553,8 @@ async def runtime_start(req: StartRequest) -> dict[str, Any]:
         moe_cache_cpu_share=req.moe_cache_cpu_share, load_mode=req.load_mode,
         mmproj_path=req.mmproj_path)
     res = await runtime.start(cfg, artifact_id=req.artifact_id)
+    res["backend_id"] = req.backend_id
+    sync_backend_pid()
     if not res.get("ok"):
         raise HTTPException(502, detail=res)
     return res
@@ -508,12 +634,21 @@ async def estimate(req: EstimateRequest) -> dict[str, Any]:
         except Exception:
             pass
     try:
-        gg = read_metadata(art["local_path"])
-        plan = memory_plan(gg, cfg,
-                           gpu["vram_total_mib"] if gpu else None,
-                           gpu["vram_free_mib"] if gpu else None, ram_avail)
+        if req.backend_id == "ninfer" or art["local_path"].endswith(".ninfer"):
+            from ..performance.memory_plan import ninfer_memory_plan
+            # documented expert bytes from the backend's own shipped host config (13.1 GiB class)
+            doc_experts = 13.1 * 1024 * 1024 * 1024 if art.get("is_moe") else None
+            plan = ninfer_memory_plan(Path(art["local_path"]).stat().st_size, cfg,
+                                      gpu["vram_total_mib"] if gpu else None,
+                                      gpu["vram_free_mib"] if gpu else None, ram_avail,
+                                      documented_expert_bytes=doc_experts)
+        else:
+            gg = read_metadata(art["local_path"])
+            plan = memory_plan(gg, cfg,
+                               gpu["vram_total_mib"] if gpu else None,
+                               gpu["vram_free_mib"] if gpu else None, ram_avail)
     except GgufError as e:
-        return {"can_run": None, "reason": f"GGUF unreadable: {e}", "requires_restart": True,
+        return {"can_run": None, "reason": f"artifact unreadable: {e}", "requires_restart": True,
                 "provenance": "uncalibrated",
                 "predictions": {k: None for k in ("prefill_tps", "decode_tps", "ttft_seconds", "peak_vram_mib", "peak_ram_mib", "prefill_time_seconds")},
                 "ranges": None, "calibration_fingerprint": None,
@@ -564,6 +699,22 @@ async def estimate(req: EstimateRequest) -> dict[str, Any]:
     reason = plan.get("warnings") or ["fit computed from tensor metadata + hardware scan"]
     if plan.get("feasibility") == "NEEDS_MORE_MEMORY":
         warnings.insert(0, "predicted VRAM exceeds dedicated memory: reduce context/KV/expert cache or offload")
+    # Phase D: always attempt a hybrid placement recommendation when the requested one doesn't fit
+    placement_rec = None
+    if plan.get("feasibility") == "NEEDS_MORE_MEMORY" and req.backend_id != "ninfer":
+        try:
+            gg = read_metadata(art["local_path"])
+            rec = recommend_placement(gg, {**cfg, "gpu_layers": cfg.get("gpu_layers", 999)},
+                                      gpu["vram_total_mib"] if gpu else None,
+                                      gpu["vram_free_mib"] if gpu else None, ram_avail,
+                                      backend=req.backend_id)
+            placement_rec = {k: rec[k] for k in ("backend", "requested_feasibility", "recommendation",
+                                                 "recommendation_reason") if k in rec and rec[k] is not None}
+            if rec.get("recommendation"):
+                warnings.append("hybrid placement available: " +
+                                json.dumps(rec["recommendation"]["config"]))
+        except GgufError:
+            placement_rec = None
     return {
         "can_run": can_run,
         "reason": reason,
@@ -574,6 +725,7 @@ async def estimate(req: EstimateRequest) -> dict[str, Any]:
         "calibration_fingerprint": fingerprint,
         "warnings": warnings,
         "memory_plan": plan,
+        "placement_recommendation": placement_rec,
         "hardware_free_vram_mib": gpu.get("vram_free_mib") if gpu else None,
     }
 
@@ -584,6 +736,9 @@ async def estimate(req: EstimateRequest) -> dict[str, Any]:
 @app.post("/api/benchmarks")
 async def start_benchmark(req: BenchmarkRequest) -> dict[str, Any]:
     art = get_artifact(req.artifact_id)
+    adapter = resolve_adapter(req.backend_id)
+    runtime.adapter = adapter
+    runner.adapter = adapter
     job_id = uuid.uuid4().hex[:12]
     task = asyncio.get_event_loop().create_task(_bench_task(job_id, art, req))
     _state["bench_jobs"][job_id] = task
@@ -593,20 +748,23 @@ async def start_benchmark(req: BenchmarkRequest) -> dict[str, Any]:
 
 async def _bench_task(job_id: str, art: dict[str, Any], req: BenchmarkRequest) -> None:
     prog = _state["bench_progress"][job_id]
+    backend_id = getattr(runtime.adapter, "backend_id", "llama.cpp")
     t0 = time.time()
     try:
         prog["status"] = "loading"
+        prog["backend_id"] = backend_id
         cfg = RuntimeConfig(model_path=art["local_path"], context_tokens=req.context_tokens, **(req.config or {}))
         start = await runtime.start(cfg, artifact_id=art["id"], timeout_s=420)
         if not start.get("ok"):
             prog.update({"status": "error", "error": start.get("problems"), "logs": start.get("logs")})
             db.exec("INSERT INTO benchmarks(id,artifact_id,backend_id,backend_build,config_json,workload_json,fingerprint,quality_ok,error,started_at,finished_at,provenance) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (job_id, art["id"], "llama.cpp", runtime.adapter.manifest.build,
+                    (job_id, art["id"], backend_id, getattr(runtime.adapter.manifest, "build", None),
                      json.dumps(req.config or {}), json.dumps(req.workloads), "n/a", 0,
                      str(start.get("problems"))[:400], now_iso(), now_iso(), "measured"))
             return
         prog["status"] = "running"
         port = runtime.port
+        sync_backend_pid()
 
         async def cb(e):
             prog.update({"status": "running", "progress": e})
@@ -617,7 +775,7 @@ async def _bench_task(job_id: str, art: dict[str, Any], req: BenchmarkRequest) -
         import psutil as _ps
         peak_ram = int(_ps.Process().memory_info().rss / 1048576)
         hw = _state["hardware"]
-        fp = str(hw.get("cpu_model")) + "|" + str(hw.get("gpus", [{}])[0].get("name") if hw and hw.get("gpus") else "?") + "|" + str(runtime.adapter.manifest.build)
+        fp = str(hw.get("cpu_model")) + "|" + str(hw.get("gpus", [{}])[0].get("name") if hw and hw.get("gpus") else "?") + "|" + str(getattr(runtime.adapter.manifest, "build", None))
         agg = {"status": "done"}
         for r in results:
             bid = uuid.uuid4().hex[:12]
@@ -625,7 +783,7 @@ async def _bench_task(job_id: str, art: dict[str, Any], req: BenchmarkRequest) -
                        prefill_tps,decode_tps,ttft_ms,e2e_tps,prompt_tokens,output_tokens,peak_vram_mib,peak_ram_mib,
                        repeats,p10_decode,p90_decode,p10_prefill,p90_prefill,quality_ok,started_at,finished_at,provenance)
                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (bid, art["id"], "llama.cpp", runtime.adapter.manifest.build,
+                    (bid, art["id"], backend_id, getattr(runtime.adapter.manifest, "build", None),
                      json.dumps({**req.config, "context_tokens": req.context_tokens}),
                      json.dumps(r), fp,
                      r.get("prefill_tps"), r.get("decode_tps"), r.get("ttft_ms"), r.get("e2e_tps"),
@@ -650,6 +808,60 @@ async def list_benchmarks(artifact_id: str | None = None) -> list[dict[str, Any]
     if artifact_id:
         return db.query("SELECT * FROM benchmarks WHERE artifact_id=? ORDER BY started_at DESC", (artifact_id,))
     return db.query("SELECT * FROM benchmarks ORDER BY started_at DESC LIMIT 200")
+
+
+# --------------------------------------------------------------------------
+# Backend competition (Phase C)
+# --------------------------------------------------------------------------
+class CompetitionRequest(BaseModel):
+    artifact_id: str
+    backends: list[str] = Field(default_factory=lambda: ["llama.cpp"])
+    contexts: list[int] = Field(default_factory=lambda: [4096, 8192])
+    workloads: list[dict[str, int]] = Field(default_factory=lambda: [
+        {"prompt_tokens": 256, "output_tokens": 64},
+        {"prompt_tokens": 1024, "output_tokens": 128},
+    ])
+    repeats: int = 2
+    per_backend_config: dict[str, dict[str, Any]] = Field(default_factory=dict)
+
+
+@app.post("/api/competition")
+async def start_competition(req: CompetitionRequest) -> dict[str, Any]:
+    art = get_artifact(req.artifact_id)
+    adapters = {}
+    adapter_errors: dict[str, str] = {}
+    for b in req.backends:
+        try:
+            adapters[b] = resolve_adapter(b)
+        except HTTPException as e:
+            adapters[b] = None
+            adapter_errors[b] = str(e.detail)[:200]
+    comp = CompetitionRunner(adapters, runtime, runner, db, telemetry, _state["hardware"])
+    job_id = uuid.uuid4().hex[:12]
+
+    async def task():
+        try:
+            result = await comp.run(art, req.backends, req.contexts, req.workloads,
+                                    req.repeats, req.per_backend_config)
+            for bid, err in adapter_errors.items():
+                result["rows"].append({"backend_id": bid, "error": f"adapter unavailable: {err}"})
+            _state["bench_progress"][job_id] = {"status": "done", "kind": "competition",
+                                                "result": result}
+        except Exception as e:
+            log.exception("competition failed")
+            _state["bench_progress"][job_id] = {"status": "error", "error": str(e)[:400]}
+
+    _state["bench_jobs"][job_id] = asyncio.get_event_loop().create_task(task())
+    _state["bench_progress"][job_id] = {"status": "running", "kind": "competition"}
+    return {"competition_id": job_id, "status": "started"}
+
+
+@app.get("/api/competition/{job_id}")
+async def competition_status(job_id: str) -> dict[str, Any]:
+    prog = _state["bench_progress"].get(job_id)
+    if not prog:
+        raise HTTPException(404, "unknown competition id")
+    return {"job_id": job_id, **prog}
 
 
 @app.get("/api/benchmarks/{job_id}")
@@ -714,6 +926,52 @@ async def optimize_cancel(job_id: str) -> dict[str, Any]:
         raise HTTPException(404, "unknown optimize job")
     j["tuner"].cancel = True
     return {"ok": True, "cancelling": True}
+
+
+class MoeTuneRequest(BaseModel):
+    artifact_id: str
+    max_mib: int = 2048
+    context_tokens: int = 4096
+
+
+@app.post("/api/optimize/moe-tune")
+async def moe_tune(req: MoeTuneRequest) -> dict[str, Any]:
+    """Run the OFFICIAL llama.cpp moe-cache-tune.py (pinned commit e300919cc)
+    against this artifact. Six server launches, bounded by --max-mib. Only for
+    MoE models on the llama.cpp backend; idle use expected."""
+    art = get_artifact(req.artifact_id)
+    if not art.get("is_moe"):
+        raise HTTPException(400, "moe-cache-tune applies to MoE artifacts only")
+    script = ROOT / "vendor" / "llama.cpp" / "moe-cache-tune.py"
+    if not script.is_file():
+        raise HTTPException(500, f"official tuner script missing: {script}")
+    server_argv = [
+        BACKEND_EXE, "-m", art["local_path"],
+        "-ngl", "999", "--cpu-moe", "-c", str(req.context_tokens), "-fa", "on",
+        "-ctk", "q8_0", "-ctv", "q8_0", "--host", "127.0.0.1", "--port", "0",
+    ]
+    job_id = uuid.uuid4().hex[:10]
+    prog = {"status": "running", "note": "official ggml-org tuner: 2 cache sizes x 3 cpu shares"}
+    _state["bench_progress"][f"moetune-{job_id}"] = prog
+
+    async def task():
+        try:
+            r = await asyncio.to_thread(
+                subprocess.run,
+                [sys.executable, str(script), "--max-mib", str(req.max_mib), "--", *server_argv],
+                capture_output=True, text=True, timeout=5400,
+                cwd=str(ROOT))
+            prog.update({"status": "done" if r.returncode == 0 else "error",
+                         "rc": r.returncode,
+                         "stdout_tail": r.stdout[-4000:], "stderr_tail": r.stderr[-2000:]})
+            db.set_json(f"moe_tune_{art['id']}", {"ts": now_iso(), "result": prog["stdout_tail"][-1500:]})
+        except Exception as e:
+            prog.update({"status": "error", "error": str(e)[:300]})
+
+    asyncio.get_event_loop().create_task(task())
+    return {"job_id": f"moetune-{job_id}", "status": "started",
+            "server_argv": server_argv,
+            "note": "uses the official tuner verbatim; ~6 model loads; run when idle"}
 
 
 @app.post("/api/profiles/{profile_id}/apply")

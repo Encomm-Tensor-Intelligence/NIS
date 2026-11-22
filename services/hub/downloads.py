@@ -116,40 +116,50 @@ class DownloadManager:
             headers["authorization"] = f"Bearer {j.token}"
         tmp = j.dest_path.with_suffix(j.dest_path.suffix + ".part")
         sha = hashlib.sha256()
+        max_attempts = 8
         try:
             j.status = "running"
             self._persist(j)
-            async with httpx.AsyncClient(timeout=httpx.Timeout(connect=20, read=60, write=60, pool=20), follow_redirects=True) as client:
+            for attempt in range(max_attempts):
+                sha = hashlib.sha256()
+                # resume: hash the already-downloaded prefix, then stream the rest
                 pos = tmp.stat().st_size if tmp.is_file() else 0
-                # probe size: server content-length is authoritative over caller estimate
-                probe = await client.head(url, headers=headers)
-                cl = probe.headers.get("content-length")
-                if cl:
-                    j.expected_size = int(cl)
                 if pos:
-                    headers["range"] = f"bytes={pos}-"
-                else:
-                    headers["range"] = "bytes=0-"
-                async with client.stream("GET", url, headers=headers) as r:
-                    if r.status_code not in (200, 206):
-                        if r.status_code == 416 and pos and cl and pos == int(cl):
-                            pass  # already complete
-                        else:
-                            raise RuntimeError(f"HTTP {r.status_code} for {url}")
-                    mode = "ab" if (r.status_code == 206 and pos) else "wb"
-                    j.bytes_done = pos if mode == "ab" else 0
-                    with tmp.open(mode) as f:
-                        async for chunk in r.aiter_bytes(CHUNK):
-                            while not j._pause.is_set() and not j._cancel:
-                                j.status = "paused"
-                                await asyncio.sleep(0.3)
-                            if j._cancel:
-                                raise asyncio.CancelledError()
-                            if j.status == "paused":
-                                j.status = "running"
-                            f.write(chunk)
-                            j.bytes_done += len(chunk)
+                    with tmp.open("rb") as f:
+                        for chunk in iter(lambda: f.read(1 << 22), b""):
                             sha.update(chunk)
+                async with httpx.AsyncClient(timeout=httpx.Timeout(connect=20, read=120, write=60, pool=20), follow_redirects=True) as client:
+                    probe = await client.head(url, headers=headers)
+                    cl = probe.headers.get("content-length")
+                    if cl:
+                        j.expected_size = int(cl)
+                    if pos == j.expected_size and j.expected_size:
+                        break  # file complete
+                    headers["range"] = f"bytes={pos}-"
+                    async with client.stream("GET", url, headers=headers) as r:
+                        if r.status_code not in (200, 206):
+                            if r.status_code == 416 and pos and cl and pos == int(cl):
+                                break  # already complete
+                            raise RuntimeError(f"HTTP {r.status_code} for {url}")
+                        mode = "ab" if (r.status_code == 206 and pos) else "wb"
+                        j.bytes_done = pos if mode == "ab" else 0
+                        with tmp.open(mode) as f:
+                            async for chunk in r.aiter_bytes(CHUNK):
+                                while not j._pause.is_set() and not j._cancel:
+                                    j.status = "paused"
+                                    await asyncio.sleep(0.3)
+                                if j._cancel:
+                                    raise asyncio.CancelledError()
+                                if j.status == "paused":
+                                    j.status = "running"
+                                f.write(chunk)
+                                j.bytes_done += len(chunk)
+                                sha.update(chunk)
+                if j.expected_size and j.bytes_done >= j.expected_size:
+                    break
+                # connection dropped mid-stream: loop and resume from .part
+                log.info("download %s interrupted at %s bytes; resuming (attempt %d)", j.id, j.bytes_done, attempt + 1)
+                await asyncio.sleep(2)
             if j.expected_size and j.bytes_done != j.expected_size:
                 raise RuntimeError(f"incomplete transfer {j.bytes_done}/{j.expected_size}")
             digest = sha.hexdigest()

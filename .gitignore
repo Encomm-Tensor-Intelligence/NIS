@@ -8,3 +8,5 @@ logs/
 *.pyc
 __pycache/
 apps/desktop/src-tauri/target/
+backend_store/ninfer/
+vendor/
