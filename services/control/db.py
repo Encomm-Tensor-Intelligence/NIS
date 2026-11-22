@@ -12,6 +12,12 @@ from pathlib import Path
 from typing import Any
 
 _SCHEMA = """
+CREATE TABLE IF NOT EXISTS model_folders (
+  id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE,
+  recursive INTEGER DEFAULT 1, enabled INTEGER DEFAULT 1,
+  added_at TEXT, last_scan TEXT, status TEXT DEFAULT 'pending',
+  error TEXT, discovered INTEGER DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS kv (
   key TEXT PRIMARY KEY, value TEXT
 );
@@ -61,6 +67,8 @@ CREATE TABLE IF NOT EXISTS profiles (
 CREATE TABLE IF NOT EXISTS telemetry_retention (
   metric TEXT PRIMARY KEY, max_points INTEGER
 );
+CREATE INDEX IF NOT EXISTS idx_artifacts_repo ON model_artifacts(repo_id);
+CREATE INDEX IF NOT EXISTS idx_benchmarks_artifact ON benchmarks(artifact_id);
 """
 
 
@@ -95,6 +103,20 @@ class DB:
             if decl and c not in cols:
                 try:
                     self.conn.execute(f"ALTER TABLE profiles ADD COLUMN {c} {decl}")
+                except sqlite3.OperationalError:
+                    pass
+        acols = {r["name"] for r in self.conn.execute("PRAGMA table_info(model_artifacts)")}
+        aadd = {
+            "folder_id": "TEXT",
+            "availability": "TEXT DEFAULT 'available'",   # available | missing
+            "scan_status": "TEXT",                         # ok | metadata-error | partial
+            "origin": None,                                # exists: download|import
+            "format": None,                                # exists: artifact_kind
+        }
+        for c, decl in aadd.items():
+            if decl and c not in acols:
+                try:
+                    self.conn.execute(f"ALTER TABLE model_artifacts ADD COLUMN {c} {decl}")
                 except sqlite3.OperationalError:
                     pass
 

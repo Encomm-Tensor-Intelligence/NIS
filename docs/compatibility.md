@@ -41,13 +41,17 @@
 - Measurement convention: backend decode counters include DSpark drafted/verified tokens; client-delivered
   cadence is lower (~1 s/token observed). Both reported with provenance.
 
-### Project Maya — BLOCKED WITH EVIDENCE (Phase 8 verification)
-- v1.1.74 exists (published 2026-11-22) and adds Windows Inkling 2 Mini support per release notes —
-  but **the release ships zero binary assets** (verified via GitHub API `assets: []`).
-- Source build path requires CUDA toolkit + MSVC + CMake (20–40 min build); this machine has neither
-  `nvcc` nor `cl.exe` (probed). Integration therefore BLOCKED with recorded evidence, not silently disabled.
-- When binaries appear (or a toolchain is installed), `/api/backends` remains the single discovery surface;
-  the adapter contract (services/backends/base.py) is ready for a MayaAdapter.
+### Project Maya — integration path investigated (contract: "missing binary ≠ impossible")
+- v1.1.74 ships zero binary assets (verified via GitHub API `assets: []`).
+- **Source build IS documented and concrete** (docs/WINDOWS.md, fetched 2026-11-22):
+  CUDA Toolkit 12.8+ (CUDA 13 works on RTX 20+), VS2022 Build Tools (MSVC v143 + Win11 SDK),
+  64-bit Python 3.10+, then `START-MAYA.bat --check` (validates prerequisites WITHOUT building),
+  then `--setup` (builds engine into its own .venv; CMake+Ninja auto-installed). Not WSL2.
+- **This machine**: no CUDA toolkit, no MSVC (`nvcc`/`cl.exe` probed absent) — a multi-GB toolchain
+  install is required before `--check`/build can run. NIS does not install system toolchains silently.
+- **Integration verdict**: POSSIBLE with toolchain install + successful `--check` + build; the
+  MayaAdapter slot accepts a built engine path. Until then NIS reports "BLOCKED with documented path",
+  never "impossible" and never "supported".
 
 
 ### Inkling 2 Mini (Phase 6 target model)

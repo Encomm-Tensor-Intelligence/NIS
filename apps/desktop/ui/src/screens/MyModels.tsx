@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { api, fmtNum } from "../api";
 import { Banner, Btn, Row, StatusPill } from "../components";
+import { FoldersPanel } from "./FoldersPanel";
 
 // My Models: the "what do I have and how fast does it run" screen.
 // Optimized Performance card shows ONLY measured numbers when they exist —
@@ -39,6 +40,8 @@ export function MyModels({ onNavigate, runtime }: any) {
     <div className="screen">
       <h1>My Models <span className="muted h-sub">pick a model, run it, see its verified performance</span></h1>
       {msg && <Banner kind={msg.kind}>{msg.text}</Banner>}
+      <FoldersPanel onChange={refresh} />
+      <Btn onClick={() => api.refreshAvailability()} title="mark models from disconnected drives as unavailable">Refresh availability</Btn>
       {!models.length && (
         <Banner kind="info">No models yet — open <b>Find Models</b>, search Hugging Face, and download one.</Banner>
       )}
@@ -52,13 +55,14 @@ export function MyModels({ onNavigate, runtime }: any) {
             <div className="model-head">
               <div>
                 <div className="model-name">{m.file_name}</div>
-                <div className="muted small">
+                <div className="muted small" title={m.local_path}>
                   {m.arch || "?"}{m.is_moe ? ` · MoE (${m.inspection?.n_experts_active ?? "?"}/${m.inspection?.n_experts ?? "?"} experts)` : ""}
                   {m.size_bytes ? ` · ${(m.size_bytes / 1073741824).toFixed(2)} GiB` : ""}
-                  {m.source === "import" ? " · imported" : ""}
+                  · {m.source === "discovered" ? "discovered in your folders" : m.source === "download" ? "downloaded" : "imported"}
                 </div>
               </div>
               <div className="model-actions">
+                {m.availability === "missing" && <span className="pill err">UNAVAILABLE (drive/folder disconnected)</span>}
                 {running && <StatusPill status="READY" />}
                 <Btn kind="primary" onClick={() => runModel(m)} disabled={busy === m.id || !m.present}>
                   {busy === m.id ? "Starting…" : running ? "Restart" : "Run"}
@@ -66,6 +70,7 @@ export function MyModels({ onNavigate, runtime }: any) {
                 {running && <Btn onClick={() => onNavigate("chat")}>Chat →</Btn>}
                 <Btn onClick={() => onNavigate("optimize")}>Auto Optimize</Btn>
                 {prof && <Btn onClick={() => api.applyProfile(prof.id).then(refresh)} title="load the saved fastest-verified configuration">Restore Best Settings</Btn>}
+                <Btn title="open the containing folder in Explorer" onClick={() => api.reveal(m.local_path)}>Show in Folder</Btn>
               </div>
             </div>
 

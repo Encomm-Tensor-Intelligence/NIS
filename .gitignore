@@ -10,3 +10,5 @@ __pycache/
 apps/desktop/src-tauri/target/
 backend_store/ninfer/
 vendor/
+packaging/dist/
+packaging/build/

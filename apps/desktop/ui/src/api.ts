@@ -49,6 +49,21 @@ export const api = {
   cancelOptimize: (id: string) => j(`/api/optimize/${id}/cancel`, { method: "POST" }),
   startCompetition: (body: object) => j("/api/competition", { method: "POST", body: JSON.stringify(body) }),
   competitionStatus: (id: string) => j(`/api/competition/${id}`),
+  // model library
+  folders: () => j("/api/library/folders"),
+  addFolder: (path: string, recursive = true) =>
+    j("/api/library/folders", { method: "POST", body: JSON.stringify({ path, recursive }) }),
+  removeFolder: (id: string) => j(`/api/library/folders/${id}`, { method: "DELETE" }),
+  setFolder: (id: string, patch: object) =>
+    j(`/api/library/folders/${id}`, { method: "PATCH", body: JSON.stringify(patch) }),
+  scanFolder: (id: string) => j(`/api/library/folders/${id}/scan`, { method: "POST" }),
+  scanAll: () => j("/api/library/scan-all", { method: "POST" }),
+  reveal: (path: string) => j("/api/library/reveal", { method: "POST", body: JSON.stringify({ path }) }),
+  setDownloadDir: (path: string) =>
+    j("/api/library/download-dir", { method: "POST", body: JSON.stringify({ path }) }),
+  enqueueDownloadAt: (repo_id: string, file_name: string, dest_dir: string, expected_size?: number, sha256?: string, kind?: string) =>
+    j("/api/downloads", { method: "POST", body: JSON.stringify({ repo_id, file_name, dest_dir, expected_size, sha256, kind }) }),
+  refreshAvailability: () => j("/api/library/availability/refresh", { method: "POST" }),
   profiles: () => j("/api/profiles"),
   applyProfile: (id: string) => j(`/api/profiles/${id}/apply`, { method: "POST" }),
   telemetry: () => j("/api/telemetry/current"),

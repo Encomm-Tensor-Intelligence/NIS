@@ -93,10 +93,14 @@ class DownloadManager:
     def enqueue(self, job_id: str, repo_id: str, file_name: str, revision: str = "main",
                 url: str | None = None, expected_size: int | None = None,
                 kind: str = "gguf", sha256_expected: str | None = None,
-                token: str | None = None) -> DownloadJob:
-        sub = repo_id.split("/")[-1]
-        dest = self.models_dir / sub / file_name
-        dest.parent.mkdir(parents=True, exist_ok=True)
+                token: str | None = None, dest_dir: Path | None = None) -> DownloadJob:
+        # repo-identity structure avoids collisions between similarly named files:
+        # <dest>/<owner>__<repo-name>/<file>
+        owner = repo_id.split("/")[0] if "/" in repo_id else "local"
+        name = repo_id.split("/")[-1]
+        base = (Path(dest_dir) if dest_dir else self.models_dir) / f"{owner}__{name}"
+        base.mkdir(parents=True, exist_ok=True)
+        dest = base / file_name
         j = DownloadJob(job_id, repo_id, file_name, revision, dest, expected_size, kind,
                         sha256_expected, token)
         j.url = url

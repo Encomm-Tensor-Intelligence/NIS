@@ -29,11 +29,13 @@ from ..backends.llamacpp import LlamaCppAdapter
 from ..backends.ninfer import NInferAdapter
 from ..backends.base import RuntimeConfig, CompatStatus
 from ..backends.registry import ReleaseInstaller, BACKEND_CATALOG
+from ..backends.prepare import prepare_for_backend
 from ..control.db import DB, now_iso
 from ..control.runtime import RuntimeManager
 from ..hardware.profiler import scan as hw_scan
 from ..hub.catalog import Catalog
 from ..hub.downloads import DownloadManager
+from ..hub.library import ModelLibrary
 from ..models.gguf import read_metadata, architecture_summary, expert_memory_split, GgufError
 from ..performance.memory_plan import memory_plan, recommend_placement
 from ..performance.predictor import predict
@@ -46,14 +48,30 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname
 log = logging.getLogger("nis.control")
 
 ROOT = Path(__file__).resolve().parents[2]
+if getattr(sys, "frozen", False):  # PyInstaller: resources live in _MEIPASS / exe dir
+    ROOT = Path(sys._MEIPASS)
 DATA_DIR = Path(os.environ.get("NIS_DATA_DIR", ROOT / "data"))
 MODELS_DIR = Path(os.environ.get("NIS_MODELS_DIR", ROOT / "models"))
-BACKEND_EXE = os.environ.get(
-    "NIS_LLAMA_SERVER",
-    str(ROOT / "backend_store" / "llama.cpp" / "b12631" / "bin" / "llama-server.exe"),
-)
+
+
+def _find_backend_exe() -> str:
+    env = os.environ.get("NIS_LLAMA_SERVER")
+    if env:
+        return env
+    candidates = [
+        ROOT / "backend_store" / "llama.cpp" / "b12631" / "bin" / "llama-server.exe",
+        # packaged layout: backend store ships next to the executable
+        Path(sys.executable).resolve().parent / "backend_store" / "llama.cpp" / "b12631" / "bin" / "llama-server.exe",
+    ]
+    for c in candidates:
+        if c.is_file():
+            return str(c)
+    return str(candidates[0])
+
+
+BACKEND_EXE = _find_backend_exe()
 CONTROL_PORT = int(os.environ.get("NIS_CONTROL_PORT", "7331"))
-UI_DIST = ROOT / "apps" / "desktop" / "ui" / "dist"
+UI_DIST = (ROOT / "ui") if getattr(sys, "frozen", False) else (ROOT / "apps" / "desktop" / "ui" / "dist")
 
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 MODELS_DIR.mkdir(parents=True, exist_ok=True)
@@ -62,6 +80,7 @@ db = DB(DATA_DIR / "nis.sqlite3")
 telemetry = TelemetryCollector()
 catalog = Catalog()
 downloads = DownloadManager(db, MODELS_DIR)
+library = ModelLibrary(db)
 
 app = FastAPI(title="NEXUS Inference Studio Control Plane", version="1.0.0")
 app.add_middleware(
@@ -167,15 +186,6 @@ class EstimateRequest(BaseModel):
     planned_output_tokens: int = 512
     mode: str = "balanced"
     settings: dict[str, Any] = Field(default_factory=dict)
-
-
-class DownloadRequest(BaseModel):
-    repo_id: str
-    file_name: str
-    revision: str = "main"
-    kind: str = "gguf"
-    expected_size: Optional[int] = None
-    sha256: Optional[str] = None
 
 
 class BenchmarkRequest(BaseModel):
@@ -419,12 +429,12 @@ def register_artifact(path: Path, source: str = "import", repo_id: str | None = 
                       kind: str = "gguf") -> str:
     aid = hashlib.sha256(str(path).encode()).hexdigest()[:12]
     sha = sha256
-    if sha is None and path.is_file() and path.stat().st_size < 8 << 30:
+    if sha is None and path.is_file() and path.stat().st_size < (1 << 30):
         h = hashlib.sha256()
         with path.open("rb") as f:
             for chunk in iter(lambda: f.read(1 << 22), b""):
                 h.update(chunk)
-        sha = h.hexdigest()
+        sha = h.hexdigest()  # small files only; big ones hash lazily on demand
     insp = inspect_artifact(str(path))
     db.exec(
         """INSERT INTO model_artifacts(id,repo_id,revision,file_name,local_path,size_bytes,sha256,quant,arch,ctx_train,is_moe,source,artifact_kind,added_at,notes)
@@ -472,6 +482,24 @@ async def delete_model(artifact_id: str, delete_file: bool = True) -> dict[str, 
     return {"deleted": artifact_id, "file_deleted": delete_file}
 
 
+class DownloadRequest(BaseModel):
+    repo_id: str
+    file_name: str
+    revision: str = "main"
+    kind: str = "gguf"
+    expected_size: Optional[int] = None
+    sha256: Optional[str] = None
+    dest_dir: Optional[str] = None      # per-download destination override
+
+
+def _disk_free_gib(path: Path) -> float:
+    try:
+        import psutil
+        return psutil.disk_usage(str(path)).free / 1024**3
+    except Exception:
+        return -1.0
+
+
 @app.post("/api/downloads")
 async def start_download(req: DownloadRequest) -> dict[str, Any]:
     detail = catalog.model_detail(req.repo_id, req.revision)
@@ -483,12 +511,45 @@ async def start_download(req: DownloadRequest) -> dict[str, Any]:
     if not match:
         raise HTTPException(404, f"file {req.file_name} not in repo; files: {[f['name'] for f in all_files][:20]}")
     expected = req.expected_size or match[0]["size"]
+    want_sha = match[0]["lfs_sha256"] or req.sha256
+
+    # 1.5 reuse-before-download: same verified artifact already registered locally?
+    if want_sha:
+        dup = db.query("SELECT * FROM model_artifacts WHERE sha256=? AND availability='available' LIMIT 1",
+                       (want_sha,))
+        if dup:
+            return {"reused": True, "artifact": dup[0],
+                    "note": "identical verified artifact already in your library — download skipped"}
+
+    # destination: per-download override > remembered default > managed models dir
+    dest_dir = Path(req.dest_dir) if req.dest_dir else Path(db.get_kv("download_dir") or MODELS_DIR)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    free = _disk_free_gib(dest_dir)
+    if expected and free >= 0 and expected / 1024**3 > free - 1.0:
+        raise HTTPException(507, f"not enough disk space at {dest_dir}: need {expected/1024**3:.1f} GiB, "
+                                 f"free {free:.1f} GiB — pick another destination or free up space")
+    if expected:
+        detail["required_gib"] = round(expected / 1024**3, 2)
+        detail["free_gib"] = round(free, 1)
+
+    # collision: never overwrite an existing verified file unexpectedly
+    sub = req.repo_id.replace("/", "__")
+    final = dest_dir / sub / req.file_name
+    if final.is_file() and expected and final.stat().st_size == expected:
+        aid = register_artifact(final, source="download", repo_id=req.repo_id,
+                                revision=req.revision, sha256=want_sha, kind=req.kind)
+        return {"reused": True, "artifact": db.query("SELECT * FROM model_artifacts WHERE id=?", (aid,))[0],
+                "note": "a complete file with the exact expected size already exists at the destination — registered, not overwritten"}
+
     url = catalog.download_url(req.repo_id, req.file_name, req.revision)
     job_id = uuid.uuid4().hex[:12]
     job = downloads.enqueue(job_id, req.repo_id, req.file_name, req.revision, url=url,
                             expected_size=expected, kind=req.kind,
-                            sha256_expected=(match[0]["lfs_sha256"] or req.sha256))
-    return {"job": job.snapshot()}
+                            sha256_expected=want_sha, dest_dir=dest_dir)
+    snap = job.snapshot()
+    snap["required_gib"] = detail.get("required_gib")
+    snap["free_gib"] = detail.get("free_gib")
+    return {"job": snap}
 
 
 @app.get("/api/downloads")
@@ -532,6 +593,127 @@ async def _on_download_finished(job) -> None:
 
 downloads.on_finished = _on_download_finished
 
+
+
+
+# --------------------------------------------------------------------------
+# Model Library Manager (folders, discovery, reveal)
+# --------------------------------------------------------------------------
+class FolderRequest(BaseModel):
+    path: str
+    recursive: bool = True
+    enabled: bool = True
+
+
+@app.post("/api/library/folders")
+async def add_folder(req: FolderRequest) -> dict[str, Any]:
+    try:
+        row = library.add_folder(req.path, recursive=req.recursive, enabled=req.enabled)
+        return {"folder": dict(row)}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.get("/api/library/folders")
+async def list_folders() -> dict[str, Any]:
+    return {"folders": library.list_folders(),
+            "download_dir": db.get_kv("download_dir") or str(MODELS_DIR)}
+
+
+@app.delete("/api/library/folders/{folder_id}")
+async def remove_folder(folder_id: str) -> dict[str, Any]:
+    try:
+        return library.remove_folder(folder_id)
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+
+
+class FolderUpdate(BaseModel):
+    enabled: Optional[bool] = None
+    recursive: Optional[bool] = None
+
+
+@app.patch("/api/library/folders/{folder_id}")
+async def update_folder(folder_id: str, req: FolderUpdate) -> dict[str, Any]:
+    try:
+        return library.set_folder(folder_id, enabled=req.enabled, recursive=req.recursive)
+    except (ValueError, IndexError):
+        raise HTTPException(404, "unknown folder id")
+
+
+@app.post("/api/library/folders/{folder_id}/scan")
+async def scan_folder(folder_id: str) -> dict[str, Any]:
+    rows = db.query("SELECT enabled FROM model_folders WHERE id=?", (folder_id,))
+    if not rows:
+        raise HTTPException(404, "unknown folder id")
+    if not rows[0]["enabled"]:
+        raise HTTPException(409, "folder is disabled")
+    task = asyncio.get_event_loop().create_task(
+        asyncio.to_thread(library.scan_folder, folder_id))
+    _state["bench_jobs"][f"scan-{folder_id}"] = task
+    _state["bench_progress"][f"scan-{folder_id}"] = {"status": "scanning", "kind": "scan"}
+    return {"status": "scanning", "progress": library.progress(folder_id)}
+
+
+@app.post("/api/library/scan-all")
+async def scan_all_folders() -> dict[str, Any]:
+    out = []
+    for f in library.list_folders():
+        if f["enabled"] and f["accessible"]:
+            r = await asyncio.to_thread(library.scan_folder, f["id"])
+            out.append({"folder": f["path"], **r})
+    library.refresh_availability()
+    return {"scans": out}
+
+
+@app.get("/api/library/scan/{folder_id}/progress")
+async def scan_progress(folder_id: str) -> dict[str, Any]:
+    p = library.progress(folder_id)
+    if p is None:
+        raise HTTPException(404, "no scan started for this folder")
+    return p
+
+
+@app.post("/api/library/scan/{folder_id}/cancel")
+async def scan_cancel(folder_id: str) -> dict[str, Any]:
+    library.cancel_scan(folder_id)
+    return {"ok": True}
+
+
+@app.post("/api/library/availability/refresh")
+async def refresh_availability() -> dict[str, Any]:
+    return {"changed": library.refresh_availability()}
+
+
+class RevealRequest(BaseModel):
+    path: str
+
+
+@app.post("/api/library/reveal")
+async def reveal_in_folder(req: RevealRequest) -> dict[str, Any]:
+    """Open Explorer with the file selected. Local desktop action only."""
+    p = Path(req.path)
+    if not p.is_file():
+        raise HTTPException(404, "file not found")
+    import subprocess
+    subprocess.Popen(["explorer", "/select,", str(p)])
+    return {"ok": True}
+
+
+class DownloadDirRequest(BaseModel):
+    path: str
+
+
+@app.post("/api/library/download-dir")
+async def set_download_dir(req: DownloadDirRequest) -> dict[str, Any]:
+    p = Path(req.path)
+    if p.exists() and not p.is_dir():
+        raise HTTPException(400, "path exists and is not a directory")
+    p.mkdir(parents=True, exist_ok=True)
+    db.set_kv("download_dir", str(p.resolve()))
+    downloads.models_dir = p.resolve()
+    return {"download_dir": str(p.resolve()),
+            "free_gib": round(psutil.disk_usage(str(p)).free / 1024**3, 1)}
 
 # --------------------------------------------------------------------------
 # Runtime
@@ -610,6 +792,21 @@ async def runtime_status() -> dict[str, Any]:
 # --------------------------------------------------------------------------
 # Compatibility
 # --------------------------------------------------------------------------
+
+@app.get("/api/models/{artifact_id}/prepare/{backend_id}")
+async def prepare_artifact(artifact_id: str, backend_id: str) -> dict[str, Any]:
+    """Backend-aware readiness check: can this backend run this artifact, and
+    what (if anything) must be downloaded first? CPU-only; never loads weights."""
+    art = get_artifact(artifact_id)
+    adapter = resolve_adapter(backend_id) if backend_id != "ninfer" else (_state.get("ninfer_adapter") or await ensure_ninfer_probed())
+    insp = await adapter.inspect_model(art["local_path"])
+    if insp.supported:
+        return {"status": "READY", "backend": backend_id, "artifact_path": art["local_path"],
+                "compat": insp.status.value, "reason": insp.reason}
+    if backend_id == "ninfer" and str(art["local_path"]).lower().endswith(".gguf"):
+        return prepare_for_backend(art["local_path"], backend_id, adapter, library, catalog, db)
+    return {"status": "INCOMPATIBLE", "backend": backend_id, "reason": insp.reason}
+
 @app.get("/api/models/{artifact_id}/compat")
 async def model_compat(artifact_id: str) -> dict[str, Any]:
     art = get_artifact(artifact_id)
