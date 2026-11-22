@@ -20,6 +20,9 @@ export function ConfigLab({ runtime }: any) {
   const [cpuMoe, setCpuMoe] = useState(false);
   const [cpuShare, setCpuShare] = useState(0.0);
   const [fa, setFa] = useState("auto");
+  const [threads, setThreads] = useState<number | null>(null);
+  const [batch, setBatch] = useState<number | null>(null);
+  const [profile, setProfile] = useState<any>(null);
   const [est, setEst] = useState<any>(null);
   const [estErr, setEstErr] = useState<string | null>(null);
   const [applying, setApplying] = useState(false);
@@ -39,6 +42,15 @@ export function ConfigLab({ runtime }: any) {
       if (ready) setBackendId(ready.backend_id);
     }).catch(() => {});
   }, []);
+
+  // track the saved optimized profile for the selected model (Restore Best + diff display)
+  useEffect(() => {
+    if (!artifactId) { setProfile(null); return; }
+    api.localModels().then((ms: any[]) => {
+      const m = ms.find((x) => x.id === artifactId);
+      setProfile(m?.profile || null);
+    }).catch(() => {});
+  }, [artifactId]);
 
   const settings = useMemo(() => ({
     kv_k: kvK, kv_v: kvV, cpu_moe: cpuMoe, expert_cache_mib: moeCache,
@@ -80,10 +92,26 @@ export function ConfigLab({ runtime }: any) {
         gpu_layers: gpuLayers === 999 ? 999 : gpuLayers, flash_attn: fa,
         cpu_moe: cpuMoe, moe_cache_mib: moeCache,
         moe_cache_cpu_share: cpuShare,
+        ...(threads ? { threads } : {}), ...(batch ? { batch } : {}),
       });
       setApplyMsg(res.ok ? `Applied & restarted on port ${res.port} (${backendId})` : `Failed: ${res.problems?.join("; ")}`);
     } catch (e: any) { setApplyMsg(`Failed: ${e.message}`); }
     finally { setApplying(false); }
+  };
+
+  const restoreBest = async () => {
+    if (!profile) return;
+    try {
+      const cfg = JSON.parse(profile.config_json || "{}");
+      setCtx(profile.tested_ctx || cfg.context_tokens || 4096);
+      setCpuMoe(!!cfg.cpu_moe); setMoeCache(cfg.moe_cache_mib || 0);
+      setCpuShare(cfg.moe_cache_cpu_share || 0);
+      setGpuLayers(cfg.gpu_layers ?? 999);
+      setKvK(cfg.kv_k || "auto"); setKvV(cfg.kv_v || "auto");
+      setFa(cfg.flash_attn || "auto");
+      setBackendId(profile.backend_id || "llama.cpp");
+      setAutoMsg({ kind: "info", text: `Restored the saved optimized configuration (measured decode ${fmtNum(profile.decode_tps, 1)} tok/s). Click Apply & Restart to run it.` });
+    } catch (e: any) { setAutoMsg({ kind: "error", text: e.message }); }
   };
 
   const autoSelectBackend = async () => {
@@ -131,6 +159,16 @@ export function ConfigLab({ runtime }: any) {
   const ranges = est?.ranges || {};
   const plan = est?.memory_plan;
   const provOf = (k: string) => ranges?.[k]?.provenance || (est?.provenance === "calibrated" ? "measured" : null);
+  // difference vs the saved optimized profile, shown honestly: estimates carry a
+  // "?" inherently; deltas vs MEASURED baselines are exact arithmetic on real numbers
+  const diffSuffix = (estVal: number | null | undefined, measured: number | null | undefined, higherBetter: boolean) => {
+    if (!estVal || !measured) return "";
+    const pct = ((estVal - measured) / measured) * 100;
+    const better = higherBetter ? pct > 2 : pct < -2;
+    const worse = higherBetter ? pct < -2 : pct > 2;
+    const arrow = better ? " ▲" : worse ? " ▼" : " ≈";
+    return ` (vs optimized ${pct >= 0 ? "+" : ""}${pct.toFixed(0)}%${arrow})`;
+  };
 
   return (
     <div className="screen">
@@ -203,12 +241,24 @@ export function ConfigLab({ runtime }: any) {
                    onChange={(e) => setCpuShare(+e.target.value)} disabled={!moeCache} />
             <b>&nbsp;{(cpuShare * 100).toFixed(0)}%</b>
           </Row>
+          <Row k="CPU threads">
+            <input type="number" min={1} max={64} value={threads ?? ""} placeholder="auto"
+                   onChange={(e) => setThreads(e.target.value ? +e.target.value : null)} />
+            <span className="muted small">&nbsp;physical-core count is usually fastest</span>
+          </Row>
+          <Row k="Batch size">
+            <input type="number" min={1} max={8192} step={16} value={batch ?? ""} placeholder="backend default"
+                   onChange={(e) => setBatch(e.target.value ? +e.target.value : null)} />
+          </Row>
           <div style={{ marginTop: 14, display: "flex", gap: 8, flexWrap: "wrap" }}>
             <Btn kind="primary" onClick={apply} disabled={applying || !artifactId}>
               {applying ? "Restarting…" : differs ? "Apply & Restart" : "Applied ✓"}
             </Btn>
             <Btn onClick={runCalibration} disabled={!artifactId}>Benchmark this config</Btn>
             <Btn onClick={autoSelectBackend} disabled={!artifactId} title="pick the fastest MEASURED backend for this model from benchmark history">Auto select fastest backend</Btn>
+            {profile && (
+              <Btn onClick={restoreBest} title="reload the saved fastest-verified configuration">⟲ Restore Best Settings</Btn>
+            )}
           </div>
           {autoMsg && <Banner kind={autoMsg.kind}>{autoMsg.text}</Banner>}
           {applyMsg && <Banner kind={applyMsg.startsWith("Applied") ? "info" : "error"}>{applyMsg}</Banner>}
@@ -218,16 +268,26 @@ export function ConfigLab({ runtime }: any) {
         <div className="card">
           <h2>What-if prediction <span className="muted h-sub">updates as sliders move; provenance shown per number</span></h2>
           <div className="preds">
-            <Prediction label="Decode TPS" value={preds.decode_tps} provenance={provOf("decode_tps")}
+            <Prediction label={"Decode TPS" + diffSuffix(preds.decode_tps, profile?.decode_tps, true)}
+                        value={preds.decode_tps} provenance={provOf("decode_tps")}
                         unit="tok/s" range={ranges?.decode_tps?.observed} />
-            <Prediction label="Prefill TPS" value={preds.prefill_tps} provenance={provOf("prefill_tps")}
+            <Prediction label={"Prefill TPS" + diffSuffix(preds.prefill_tps, profile?.prefill_tps, true)}
+                        value={preds.prefill_tps} provenance={provOf("prefill_tps")}
                         unit="tok/s" range={ranges?.prefill_tps?.observed} />
-            <Prediction label="TTFT (at prompt length)" value={preds.ttft_seconds ? preds.ttft_seconds * 1000 : null}
+            <Prediction label={"TTFT" + diffSuffix(preds.ttft_seconds ? preds.ttft_seconds * 1000 : null, profile?.ttft_ms, false)}
+                        value={preds.ttft_seconds ? preds.ttft_seconds * 1000 : null}
                         provenance={provOf("ttft_ms")} unit="ms" range={ranges?.ttft_ms?.observed} />
             <Prediction label="Prefill time" value={preds.prefill_time_seconds} provenance={est?.provenance === "calibrated" ? "interpolated-from-measured" : null} unit="s" />
             <Prediction label="Peak VRAM (predicted)" value={null} provenance={plan ? "heuristic-plan" : null} unit="MiB" />
             <Prediction label="Peak RAM (predicted)" value={null} provenance={null} unit="MiB" />
           </div>
+          {profile?.decode_tps ? (
+            <div className="muted small" style={{ marginBottom: 10 }}>
+              vs saved optimized: decode {fmtNum(profile.decode_tps, 1)} tok/s · prefill {fmtNum(profile.prefill_tps, 0)} ·
+              TTFT {fmtNum(profile.ttft_ms, 0)} ms — estimates shown above are compared against these MEASURED numbers
+              (label suffix shows the difference).
+            </div>
+          ) : null}
           <div className="card inset">
             <h3>Memory plan (from real tensor metadata + hardware scan)</h3>
             {plan ? (

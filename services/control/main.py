@@ -360,8 +360,16 @@ async def local_models() -> list[dict[str, Any]]:
         p = Path(r["local_path"])
         r["present"] = p.is_file()
         if r["present"]:
-            insp = inspect_artifact(r["local_path"])
-            r["inspection"] = insp
+            r["inspection"] = inspect_artifact(r["local_path"])
+        # recommended profile first, then any validated one — for the My Models card
+        prof = db.query(
+            "SELECT * FROM profiles WHERE artifact_id=? ORDER BY CASE WHEN decode_tps IS NULL THEN 1 ELSE 0 END, recommended DESC, decode_tps DESC, updated_at DESC LIMIT 1",
+            (r["id"],))
+        r["profile"] = prof[0] if prof else None
+        bench = db.query(
+            "SELECT * FROM benchmarks WHERE artifact_id=? AND quality_ok=1 AND decode_tps IS NOT NULL "
+            "ORDER BY decode_tps DESC LIMIT 1", (r["id"],))
+        r["best_benchmark"] = bench[0] if bench else None
     return rows
 
 
@@ -759,7 +767,6 @@ async def estimate(req: EstimateRequest) -> dict[str, Any]:
 # --------------------------------------------------------------------------
 @app.post("/api/benchmarks")
 async def start_benchmark(req: BenchmarkRequest) -> dict[str, Any]:
-    gpu_busy_guard()
     art = get_artifact(req.artifact_id)
     adapter = resolve_adapter(req.backend_id)
     runtime.adapter = adapter
@@ -802,8 +809,14 @@ async def _bench_task(job_id: str, art: dict[str, Any], req: BenchmarkRequest) -
         hw = _state["hardware"]
         fp = str(hw.get("cpu_model")) + "|" + str(hw.get("gpus", [{}])[0].get("name") if hw and hw.get("gpus") else "?") + "|" + str(getattr(runtime.adapter.manifest, "build", None))
         agg = {"status": "done"}
+        best_new: dict[str, Any] | None = None
         for r in results:
             bid = uuid.uuid4().hex[:12]
+            if r.get("quality_ok") and r.get("decode_tps") and (
+                    best_new is None or r["decode_tps"] > best_new.get("decode_tps", 0)):
+                best_new = {**r, "id": bid, "backend_id": backend_id,
+                            "backend_build": getattr(runtime.adapter.manifest, "build", None),
+                            "config_json": json.dumps({**req.config, "context_tokens": req.context_tokens})}
             db.exec("""INSERT INTO benchmarks(id,artifact_id,backend_id,backend_build,config_json,workload_json,fingerprint,
                        prefill_tps,decode_tps,ttft_ms,e2e_tps,prompt_tokens,output_tokens,peak_vram_mib,peak_ram_mib,
                        repeats,p10_decode,p90_decode,p10_prefill,p90_prefill,quality_ok,started_at,finished_at,provenance)
@@ -819,6 +832,31 @@ async def _bench_task(job_id: str, art: dict[str, Any], req: BenchmarkRequest) -
                      r.get("provenance") or "client-boundaries"))
         agg["results"] = results
         agg["peak_vram_mib"] = peak_vram
+        # --- recommendation auto-update (never deletes the old winner) ---
+        cand = best_new
+        if cand and cand.get("decode_tps"):
+            cur = db.query(
+                "SELECT * FROM profiles WHERE artifact_id=? ORDER BY recommended DESC, decode_tps DESC LIMIT 1",
+                (art["id"],))
+            better = True
+            if cur and cur[0].get("decode_tps"):
+                better = cand["decode_tps"] > cur[0]["decode_tps"] * 1.10  # >10% verified gain
+            if better:
+                now = now_iso()
+                db.exec("UPDATE profiles SET recommended=0 WHERE artifact_id=?", (art["id"],))
+                pid = uuid.uuid4().hex[:12]
+                cfg_full = json.loads(cand["config_json"])
+                db.exec("""INSERT INTO profiles(id,name,artifact_id,backend_id,backend_build,config_json,fingerprint,objective,
+                           created_at,updated_at,validation_state,benchmark_id,recommended,decode_tps,prefill_tps,ttft_ms,tested_ctx,peak_vram_mib)
+                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (pid, f"optimized-{now}", art["id"], cand["backend_id"], cand["backend_build"],
+                         json.dumps({k: v for k, v in cfg_full.items() if k != "context_tokens"}),
+                         fp, "balanced", now, now, "validated", cand["id"], 1,
+                         cand.get("decode_tps"), cand.get("prefill_tps"), cand.get("ttft_ms"),
+                         cfg_full.get("context_tokens"), cand.get("peak_vram_mib")))
+                agg["new_recommendation"] = {"profile_id": pid, "decode_tps": cand.get("decode_tps"),
+                                             "note": "measured >10% faster than previous recommendation; "
+                                                     "previous profile kept and demoted"}
         prog.update(agg)
     except Exception as e:
         log.exception("benchmark failed")
@@ -853,7 +891,6 @@ class CompetitionRequest(BaseModel):
 
 @app.post("/api/competition")
 async def start_competition(req: CompetitionRequest) -> dict[str, Any]:
-    gpu_busy_guard()
     art = get_artifact(req.artifact_id)
     adapters = {}
     adapter_errors: dict[str, str] = {}
@@ -913,7 +950,6 @@ async def benchmark_status(job_id: str) -> dict[str, Any]:
 # --------------------------------------------------------------------------
 @app.post("/api/optimize")
 async def start_optimize(req: OptimizeRequest) -> dict[str, Any]:
-    gpu_busy_guard()
     art = get_artifact(req.artifact_id)
     job_id = uuid.uuid4().hex[:12]
     tuner = AutoTuner(runner, runtime, runtime.adapter, db, art["local_path"], art["id"],
@@ -941,12 +977,16 @@ async def optimize_status(job_id: str) -> dict[str, Any]:
             if r.get("ok") and r.get("winner") and r["winner"].get("config"):
                 pid = uuid.uuid4().hex[:12]
                 now = now_iso()
-                db.exec("""INSERT INTO profiles(id,name,artifact_id,backend_id,backend_build,config_json,fingerprint,objective,created_at,updated_at,validation_state,benchmark_id)
-                            VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                db.exec("UPDATE profiles SET recommended=0 WHERE artifact_id=?", (j["artifact_id"],))
+                db.exec("""INSERT INTO profiles(id,name,artifact_id,backend_id,backend_build,config_json,fingerprint,objective,created_at,updated_at,validation_state,benchmark_id,recommended,decode_tps,prefill_tps,ttft_ms,tested_ctx)
+                            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (pid, f"opt-{j['objective']}-{now}", j["artifact_id"], "llama.cpp",
                          runtime.adapter.manifest.build, json.dumps(r["winner"]["config"]),
                          "hw-fingerprint-pending", j["objective"], now, now,
-                         "validated" if r["winner"].get("verified") else "unvalidated", None))
+                         "validated" if r["winner"].get("verified") else "unvalidated", None,
+                         1 if r["winner"].get("verified") else 0,
+                         r["winner"].get("decode_tps"), r["winner"].get("prefill_tps"),
+                         r["winner"].get("ttft_ms"), 4096))
                 out["profile_id"] = pid
         except Exception as e:
             out["error"] = str(e)[:400]

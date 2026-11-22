@@ -127,26 +127,52 @@ export function AutoOptimize({ runtime, onNavigate }: any) {
         </div>
       )}
 
-      {result?.ok && (
-        <div className="card">
-          <h2>Conclusion</h2>
-          <Banner kind={result.conclusion === "candidate-wins" ? "info" : "warn"}>
-            <b>{result.conclusion}</b>
-            {result.conclusion === "baseline-retained-no-significant-win"
-              ? " — no candidate beat the baseline beyond noise; baseline is truthfully retained."
-              : result.conclusion === "candidate-wins"
-              ? ` — winner: ${JSON.stringify(result.winner?.config)}`
-              : ""}
-          </Banner>
-          {result.profile_id && (
-            <div style={{ marginTop: 8 }}>
-              <Btn kind="primary" onClick={() => api.applyProfile(result.profile_id).then(() => onNavigate("config"))}>
-                Apply winning profile {result.profile_id}
-              </Btn>
+      {result?.ok && (() => {
+        const w = result.winner || {};
+        const verified = w.verified === true;
+        return (
+          <>
+            <div className="card opt-card">
+              <div className="opt-title">Optimized Performance
+                <span className={`prov ${verified ? "prov-measured" : "prov-est"}`}>
+                  {verified ? "MEASURED · VERIFIED" : "MEASURED · UNVERIFIED"}
+                </span>
+              </div>
+              <div className="opt-grid">
+                <div className="opt-stat"><span className="num">{w.decode_tps ? fmtNum(w.decode_tps, 1) : "—"}</span><span className="lbl">decode tok/s</span></div>
+                <div className="opt-stat"><span className="num">{w.prefill_tps ? fmtNum(w.prefill_tps, 0) : "—"}</span><span className="lbl">prefill tok/s</span></div>
+                <div className="opt-stat"><span className="num">{w.ttft_ms ? fmtNum(w.ttft_ms, 0) : "—"}</span><span className="lbl">TTFT ms</span></div>
+                <div className="opt-stat"><span className="num">4K</span><span className="lbl">tested context</span></div>
+                <div className="opt-stat"><span className="num">{result.results?.[0]?.peak_vram_mib ? fmtNum(result.results[0].peak_vram_mib, 0) : "—"}</span><span className="lbl">VRAM MiB (peak)</span></div>
+                <div className="opt-stat"><span className="num">llama.cpp</span><span className="lbl">backend</span></div>
+              </div>
+              <div className="muted small" style={{ marginTop: 6 }}>
+                Fastest verified configuration found within this search budget — not a theoretical maximum.
+                Workload: 1024-token prompt → 256 generated tokens, representative interactive use.
+              </div>
             </div>
-          )}
-        </div>
-      )}
+            <div className="card">
+              <h2>Conclusion</h2>
+              <Banner kind={result.conclusion === "candidate-wins" ? "info" : "warn"}>
+                <b>{result.conclusion}</b>
+                {result.conclusion === "baseline-retained-no-significant-win"
+                  ? " — no candidate beat the baseline beyond noise; baseline is truthfully retained."
+                  : result.conclusion === "candidate-wins"
+                  ? ` — winner: ${JSON.stringify(w.config)}`
+                  : ""}
+              </Banner>
+              <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+                {result.profile_id && (
+                  <Btn kind="primary" onClick={() => api.applyProfile(result.profile_id).then(() => onNavigate("chat"))}>
+                    Apply & Run with these settings
+                  </Btn>
+                )}
+                <Btn onClick={() => onNavigate("mymodels")}>See My Models</Btn>
+              </div>
+            </div>
+          </>
+        );
+      })()}
 
       {events.length > 0 && (
         <div className="card">

@@ -1,5 +1,13 @@
 # NEXUS Inference Studio — Implementation Status
 
+> **Product direction (2026-11-22 contract):** universal model support, one-click Auto Optimize as the
+> centerpiece, simple default UI (Find Models / My Models / Auto Optimize / Run-Chat / Dashboard with
+> Advanced hidden), no gaming restrictions (user decides; heavy work only on explicit click; Stop kills
+> only NIS-owned processes), calibrated estimates with MEASURED/ESTIMATED/CALCULATED/UNAVAILABLE taxonomy,
+> Restore Best Settings + self-updating recommendation (>10% verified gain promotes a new profile, old is
+> kept). GPU-heavy tests only when explicitly authorized for a session — none were run in the final
+> session of this phase (CPU-only + static validation).
+
 **Date:** 2026-11-22 · **Machine:** RTX 3070 8 GiB (Ampere sm_86, WDDM, driver 621.24, CUDA UMD 13.5),
 Ryzen 7 3700X 8C/16T, 32 GiB DDR4, Windows 11 build 26300 · **All numbers below are measured on this machine.**
 

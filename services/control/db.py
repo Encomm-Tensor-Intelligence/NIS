@@ -64,6 +64,7 @@ CREATE TABLE IF NOT EXISTS telemetry_retention (
 """
 
 
+
 class DB:
     def __init__(self, path: str | Path):
         self.path = str(path)
@@ -74,7 +75,28 @@ class DB:
         with self._lock:
             self.conn.executescript(_SCHEMA)
             self.conn.execute("PRAGMA journal_mode=WAL")
+            self._migrate()
             self.conn.commit()
+
+    def _migrate(self) -> None:
+        """Additive, idempotent migrations (never destructive)."""
+        cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(profiles)")}
+        add = {
+            "recommended": "INTEGER DEFAULT 0",
+            "objective": None,  # exists already; guard anyway
+            "decode_tps": "REAL",
+            "prefill_tps": "REAL",
+            "ttft_ms": "REAL",
+            "tested_ctx": "INTEGER",
+            "peak_vram_mib": "INTEGER",
+            "model_label": "TEXT",
+        }
+        for c, decl in add.items():
+            if decl and c not in cols:
+                try:
+                    self.conn.execute(f"ALTER TABLE profiles ADD COLUMN {c} {decl}")
+                except sqlite3.OperationalError:
+                    pass
 
     def exec(self, sql: str, params: tuple = ()) -> sqlite3.Cursor:
         with self._lock:
