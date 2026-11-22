@@ -29,7 +29,7 @@ Ryzen 7 3700X 8C/16T, 32 GiB DDR4, Windows 11 build 26300 · **All numbers below
 - **Vision / multimodal: UNVERIFIED.** Inkling ships mmproj files; llama-server accepts `--mmproj`, but no end-to-end image test has run. UI/API never claim vision.
 - **Tool/function calling: UNVERIFIED** (no end-to-end test). Forwarding only happens for demonstrated capabilities.
 - **Project Maya: not started** (optional milestone; requires demonstrated Windows model path).
-- **Packaging: PyInstaller + NSIS specs provided but the one-file `nis-control.exe` was not produced in this session** — dev path (venv python) is the verified runtime; Tauri shell compiles (see below).
+- **Packaging: PyInstaller one-file `nis-control.exe` not yet produced** — dev path (venv python) is the verified runtime. **Tauri 2 desktop shell COMPILES** (`apps/desktop/src-tauri/target/debug/nis-desktop.exe`, ~12 min first build): spawns the control plane if absent, waits for /api/health, opens a native window at http://127.0.0.1:7331. NSIS bundling (release installer) is configured but not produced in this session.
 - **MoE expert-cache telemetry**: llama.cpp b12631 does not export per-layer expert hit/miss counters via `/metrics`; UI shows *unavailable* rather than inferring from GPU utilization (per spec A4).
 - **Credentials**: HF token support works via env/hub default locations; Windows Credential Manager/DPAPI storage is stubbed for a follow-up milestone (no plaintext storage added by NIS itself).
 - **CPU instruction-set detection**: conservative (CIM/coreinfo-based), may under-report on some boards; marked low-confidence in the scan.

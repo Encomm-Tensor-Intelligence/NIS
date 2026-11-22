@@ -83,7 +83,7 @@ fn main() {
     tauri::Builder::default()
         .setup(|app| {
             if !control_plane_running() {
-                spawn_control_plane().map_err(tauri::Error::RuntimeAuthority)?;
+                spawn_control_plane().map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
             }
             // wait for readiness up to 90s (first scan + backend probe)
             let deadline = Instant::now() + Duration::from_secs(90);
