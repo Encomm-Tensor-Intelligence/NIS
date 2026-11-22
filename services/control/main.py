@@ -109,6 +109,7 @@ def sync_backend_pid() -> None:
 
 @app.on_event("startup")
 async def startup() -> None:
+    log.warning("NIS-BOOT-MARKER v7")
     try:
         adapter = get_adapter()
         await adapter.probe()
@@ -116,6 +117,10 @@ async def startup() -> None:
         runner.adapter = adapter
     except Exception as e:
         log.error("backend probe failed: %s", e)
+    try:
+        await ensure_ninfer_probed()
+    except Exception as e:
+        log.info("ninfer not probed: %s", e)
     # restore last hardware scan so estimator works before first scan in this process
     last = db.get_json("hardware_last_scan")
     if last:
@@ -138,7 +143,7 @@ class StartRequest(BaseModel):
     artifact_id: str
     backend_id: str = "llama.cpp"
     context_tokens: int = 8192
-    gpu_layers: int = 999
+    gpu_layers: Optional[int] = 999    # None = backend auto-fit (verified b12631)
     flash_attn: str = "auto"
     kv_k: str = "auto"
     kv_v: str = "auto"
@@ -249,17 +254,16 @@ async def backends() -> list[dict[str, Any]]:
             "tuning_dimensions": [d.__dict__ for d in a.tuning_dimensions()],
             "notes": m.notes, "status": "READY",
         })
-    # ninfer: discovered from the backend store if installed
+    # ninfer: discovered from the backend store if installed (probed singleton)
     ninfer_exes = sorted((ROOT / "backend_store" / "ninfer").glob("*/pkg/*/ninfer-serve.exe"))
     if ninfer_exes:
-        exe = str(ninfer_exes[-1])
         try:
-            na = NInferAdapter(exe)
-            manifest = await na.probe()
+            na = await ensure_ninfer_probed()
+            manifest = na.manifest
             out.append({
                 "backend_id": "ninfer", "present": True, "active": runtime.adapter is na,
                 "version": manifest.executable_version,
-                "executable": exe, "sha256": manifest.executable_sha256,
+                "executable": str(ninfer_exes[-1]), "sha256": manifest.executable_sha256,
                 "formats": manifest.formats, "modalities": manifest.modalities,
                 "verified_flags": manifest.verified_flags,
                 "verified_flag_count": len(manifest.verified_flags),
@@ -268,7 +272,7 @@ async def backends() -> list[dict[str, Any]]:
             })
         except Exception as e:
             out.append({"backend_id": "ninfer", "present": True, "status": "PROBE_FAILED",
-                        "executable": exe, "reason": str(e)[:200]})
+                        "executable": str(ninfer_exes[-1]), "reason": str(e)[:200]})
     else:
         out.append({"backend_id": "ninfer", "present": False, "status": "NOT_INSTALLED",
                     "install": "POST /api/backends/ninfer/install",
@@ -524,15 +528,35 @@ downloads.on_finished = _on_download_finished
 # --------------------------------------------------------------------------
 # Runtime
 # --------------------------------------------------------------------------
-def resolve_adapter(backend_id: str) -> Any:
-    """Resolve an adapter by backend id; fail-closed with precise reasons."""
-    if backend_id in ("llama.cpp", "llamacpp"):
-        return get_adapter()
-    if backend_id == "ninfer":
+def get_ninfer_adapter() -> Any:
+    """Probed NInferAdapter singleton; probed lazily once, cached for reuse."""
+    a = _state.get("ninfer_adapter")
+    if a is None:
         exes = sorted((ROOT / "backend_store" / "ninfer").glob("*/pkg/*/ninfer-serve.exe"))
         if not exes:
             raise HTTPException(409, "ninfer not installed — POST /api/backends/ninfer/install first")
-        return NInferAdapter(str(exes[-1]))
+        a = NInferAdapter(str(exes[-1]))
+    return a
+
+
+async def ensure_ninfer_probed() -> Any:
+    a = get_ninfer_adapter()
+    if not a.manifest.verified_flags_verified_at:
+        await a.probe()
+    _state["ninfer_adapter"] = a
+    return a
+
+
+def resolve_adapter(backend_id: str) -> Any:
+    """Resolve a PROBED adapter by backend id; fail-closed with precise reasons."""
+    if backend_id in ("llama.cpp", "llamacpp"):
+        return get_adapter()
+    if backend_id == "ninfer":
+        # returns the cached (probed) instance; probe happens at startup/install
+        a = _state.get("ninfer_adapter")
+        if a is None:
+            raise HTTPException(409, "ninfer adapter not probed yet — GET /api/backends first or retry")
+        return a
     if backend_id == "maya":
         raise HTTPException(409, "maya is BLOCKED on this machine: v1.1.74 ships no binaries and "
                                  "no CUDA toolkit/MSVC is installed (see /api/backends evidence)")
@@ -735,6 +759,7 @@ async def estimate(req: EstimateRequest) -> dict[str, Any]:
 # --------------------------------------------------------------------------
 @app.post("/api/benchmarks")
 async def start_benchmark(req: BenchmarkRequest) -> dict[str, Any]:
+    gpu_busy_guard()
     art = get_artifact(req.artifact_id)
     adapter = resolve_adapter(req.backend_id)
     runtime.adapter = adapter
@@ -814,7 +839,8 @@ async def list_benchmarks(artifact_id: str | None = None) -> list[dict[str, Any]
 # Backend competition (Phase C)
 # --------------------------------------------------------------------------
 class CompetitionRequest(BaseModel):
-    artifact_id: str
+    artifact_id: str                                  # default artifact (primary backend)
+    artifacts_by_backend: dict[str, str] = Field(default_factory=dict)  # backend_id -> artifact_id
     backends: list[str] = Field(default_factory=lambda: ["llama.cpp"])
     contexts: list[int] = Field(default_factory=lambda: [4096, 8192])
     workloads: list[dict[str, int]] = Field(default_factory=lambda: [
@@ -827,6 +853,7 @@ class CompetitionRequest(BaseModel):
 
 @app.post("/api/competition")
 async def start_competition(req: CompetitionRequest) -> dict[str, Any]:
+    gpu_busy_guard()
     art = get_artifact(req.artifact_id)
     adapters = {}
     adapter_errors: dict[str, str] = {}
@@ -836,13 +863,19 @@ async def start_competition(req: CompetitionRequest) -> dict[str, Any]:
         except HTTPException as e:
             adapters[b] = None
             adapter_errors[b] = str(e.detail)[:200]
+    arts_by_backend = {b: get_artifact(aid) for b, aid in req.artifacts_by_backend.items()
+                       if b in req.backends}
     comp = CompetitionRunner(adapters, runtime, runner, db, telemetry, _state["hardware"])
     job_id = uuid.uuid4().hex[:12]
 
     async def task():
         try:
+            def on_event(e: dict) -> None:
+                _state["bench_progress"].setdefault(job_id, {}).setdefault("events", []).append(e)
             result = await comp.run(art, req.backends, req.contexts, req.workloads,
-                                    req.repeats, req.per_backend_config)
+                                    req.repeats, req.per_backend_config,
+                                    progress_cb=on_event,
+                                    artifacts_by_backend=arts_by_backend)
             for bid, err in adapter_errors.items():
                 result["rows"].append({"backend_id": bid, "error": f"adapter unavailable: {err}"})
             _state["bench_progress"][job_id] = {"status": "done", "kind": "competition",
@@ -880,6 +913,7 @@ async def benchmark_status(job_id: str) -> dict[str, Any]:
 # --------------------------------------------------------------------------
 @app.post("/api/optimize")
 async def start_optimize(req: OptimizeRequest) -> dict[str, Any]:
+    gpu_busy_guard()
     art = get_artifact(req.artifact_id)
     job_id = uuid.uuid4().hex[:12]
     tuner = AutoTuner(runner, runtime, runtime.adapter, db, art["local_path"], art["id"],

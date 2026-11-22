@@ -47,13 +47,30 @@ class BenchmarkRunner:
         return None
 
     async def one_run(self, port: int, prompt_tokens: int, output_tokens: int,
-                      timeout_s: float = 600, salt: int = 0) -> dict[str, Any]:
+                      timeout_s: float = 600, salt: int = 0,
+                      use_chat: bool = True) -> dict[str, Any]:
+        """One timed trial. Chat endpoint by default: chat-tuned models (Inkling,
+        Qwen3) degenerate on raw text continuation of synthetic prompts — the chat
+        template is the supported and product-representative path. All streamed
+        tokens (content + reasoning) count as decode workload."""
         base = f"http://127.0.0.1:{port}"
         prompt = build_prompt(prompt_tokens, salt=salt)
-        body = {
-            "model": "bench", "prompt": prompt, "max_tokens": output_tokens,
-            "temperature": 0.0, "stream": True, "stream_options": {"include_usage": True},
-        }
+        if use_chat:
+            body: dict[str, Any] = {
+                "messages": [{"role": "user", "content": prompt}],
+                # thinking models (Inkling/Qwen3) spend tokens on template-suppressed
+                # reasoning before visible content; give headroom so visible text exists
+                "max_tokens": output_tokens + 256,
+                "temperature": 0.7, "top_p": 0.9,
+                "stream": True, "stream_options": {"include_usage": True},
+            }
+        else:
+            body = {
+                "prompt": prompt, "max_tokens": output_tokens,
+                "temperature": 0.7, "top_p": 0.9,
+                "stream": True, "stream_options": {"include_usage": True},
+            }
+        path = "/v1/chat/completions" if use_chat else "/v1/completions"
         t_submit = time.perf_counter()
         t_first: float | None = None
         t_last: float | None = None
@@ -62,7 +79,7 @@ class BenchmarkRunner:
         backend_timings: dict[str, Any] | None = None
         text_parts: list[str] = []
         async with httpx.AsyncClient(timeout=httpx.Timeout(connect=10, read=timeout_s, write=10, pool=10)) as client:
-            async with client.stream("POST", base + "/v1/completions", json=body) as r:
+            async with client.stream("POST", base + path, json=body) as r:
                 if r.status_code != 200:
                     detail = (await r.aread()).decode("utf-8", "replace")[:300]
                     return {"error": f"backend {r.status_code}: {detail}"}
@@ -82,7 +99,10 @@ class BenchmarkRunner:
                     if obj.get("usage"):
                         usage = obj["usage"]
                     choices = obj.get("choices") or []
-                    piece = (choices[0].get("text") if choices else None) or ""
+                    delta = (choices[0].get("delta") if choices and use_chat else None) or {}
+                    piece = (delta.get("content") or "") + (delta.get("reasoning_content") or "")
+                    if not use_chat:
+                        piece = (choices[0].get("text") if choices else None) or ""
                     if piece and t_first is None:
                         t_first = time.perf_counter()
                     if piece:
@@ -91,7 +111,8 @@ class BenchmarkRunner:
                         text_parts.append(piece)
         t_end = time.perf_counter()
         if t_first is None:
-            return {"error": "no tokens streamed", "text_head": "".join(text_parts)[:200]}
+            return {"error": "no tokens streamed (template-suppressed reasoning consumed max_tokens?)",
+                "text_head": "".join(text_parts)[:200], "usage_seen": usage}
         text = "".join(text_parts)
         ttft_s = t_first - t_submit
         decode_s = (t_last - t_first) if t_last and t_first and t_last > t_first else None
@@ -111,10 +132,12 @@ class BenchmarkRunner:
             prefill_tps = None
             prov = "unavailable"
         decode_tps = ((pred_n - 1) / decode_s) if (decode_s and pred_n and pred_n > 1) else None
-        # sanity check: non-empty, not pure repetition
-        ok = len(text) > 3
+        # sanity check: reject crashes, empty output, degenerate single-char repetition.
+        # (Do not style-police completions: chat-tuned models may legitimately continue
+        # a marker-word prompt with few unique words.)
+        ok = len(text) > 3 and len(set(text)) > 8
         if ok and pred_n and pred_n >= 8:
-            ok = len(set(text.split())) > 2
+            ok = len(set(text.split())) >= 2 or len(text) > 24
         return {
             "prefill_tps": prefill_tps, "decode_tps": decode_tps,
             "ttft_ms": ttft_s * 1000.0,
@@ -140,16 +163,21 @@ class BenchmarkRunner:
                 results.append({**w, "error": warm["error"]})
                 continue
             trials = []
+            all_repeat_results = []
             for rep in range(repeats):
                 r = await self.one_run(port, w["prompt_tokens"], w["output_tokens"],
                                        salt=rep + 1)
                 done += 1
+                all_repeat_results.append(r)
                 if progress_cb:
                     await progress_cb({"stage": "trial", "workload": w, "done": done, "total": total})
                 if not r.get("error") and r.get("quality_ok"):
                     trials.append(r)
             if not trials:
-                results.append({**w, "error": "all repeats failed or failed sanity check"})
+                results.append({**w, "error": "all repeats failed or failed sanity check",
+                                "failed_quality_heads": [
+                                    (t.get("quality_head") or t.get("error", ""))[:60]
+                                    for t in all_repeat_results]})
                 continue
             dec = [t["decode_tps"] for t in trials if t.get("decode_tps")]
             pre = [t["prefill_tps"] for t in trials if t.get("prefill_tps")]
@@ -175,7 +203,7 @@ class BenchmarkRunner:
                                   salt: int = 100) -> dict[str, Any]:
         """Prefill measurement via max_tokens=1 (or echo) to isolate prefill cost."""
         prompt = build_prompt(prompt_tokens, salt=salt)
-        body = {"model": "bench", "prompt": prompt, "max_tokens": 1, "temperature": 0.0, "stream": False}
+        body = {"prompt": prompt, "max_tokens": 1, "temperature": 0.0, "stream": False}
         t0 = time.perf_counter()
         async with httpx.AsyncClient(timeout=httpx.Timeout(connect=10, read=timeout_s, write=10, pool=10)) as client:
             r = await client.post(f"http://127.0.0.1:{port}/v1/completions", json=body)

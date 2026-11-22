@@ -58,8 +58,14 @@ class CompetitionRunner:
     async def run(self, artifact: dict[str, Any], backends: list[str], contexts: list[int],
                   workloads: list[dict[str, int]], repeats: int,
                   per_backend_config: dict[str, dict[str, Any]] | None,
-                  progress_cb: Callable | None = None) -> dict[str, Any]:
+                  progress_cb: Callable | None = None,
+                  artifacts_by_backend: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
+        """Run standardized trials per backend. Cross-format models pass
+        artifacts_by_backend (backend_id -> artifact row) because backends execute
+        different artifact formats/quantizations — every row carries the exact
+        artifact + quant so comparisons stay honest."""
         per_backend_config = per_backend_config or {}
+        artifacts_by_backend = artifacts_by_backend or {}
         comp_id = uuid.uuid4().hex[:12]
         rows: list[dict[str, Any]] = []
         events: list[dict[str, Any]] = []
@@ -77,17 +83,18 @@ class CompetitionRunner:
         for backend_id in backends:
             if self.cancel:
                 break
+            art_b = artifacts_by_backend.get(backend_id, artifact)
             adapter = self.adapters.get(backend_id)
             if adapter is None:
                 rows.append({"backend_id": backend_id, "error": "adapter unavailable",
-                             "artifact": artifact["file_name"]})
+                             "artifact": art_b["file_name"]})
                 continue
             # compatibility gate (spec: honest status per artifact × backend)
-            insp = await adapter.inspect_model(artifact["local_path"])
+            insp = await adapter.inspect_model(art_b["local_path"])
             if not insp.supported:
                 rows.append({"backend_id": backend_id, "compat_status": insp.status.value,
                              "error": f"incompatible: {insp.reason}",
-                             "artifact": artifact["file_name"]})
+                             "artifact": art_b["file_name"]})
                 emit({"stage": "skipped", "backend": backend_id, "reason": insp.reason})
                 continue
             for ctx in contexts:
@@ -104,8 +111,8 @@ class CompetitionRunner:
                     import psutil as _ps
                     gpu = (self.hardware.get("gpus") or [{}])[0]
                     ram_avail = int(_ps.virtual_memory().available / 1048576)
-                    if not str(artifact["local_path"]).endswith(".ninfer"):
-                        gg = read_metadata(artifact["local_path"])
+                    if not str(art_b["local_path"]).endswith(".ninfer"):
+                        gg = read_metadata(art_b["local_path"])
                         plan = memory_plan(gg, cfg_base, gpu.get("vram_total_mib"),
                                            gpu.get("vram_free_mib"), ram_avail)
                     # .ninfer artifacts: planner is ESTIMATED-only; runtime validate gates the launch
@@ -115,7 +122,7 @@ class CompetitionRunner:
                 ok, why = self.memory_feasible(backend_id, plan, ctx)
                 if not ok:
                     rows.append({"backend_id": backend_id, "ctx": ctx,
-                                 "artifact": artifact["file_name"], "error": f"not feasible: {why}"})
+                                 "artifact": art_b["file_name"], "error": f"not feasible: {why}"})
                     emit({"stage": "skipped", "backend": backend_id, "ctx": ctx, "reason": why})
                     continue
                 emit({"stage": "trial", "backend": backend_id, "ctx": ctx, "done": done,
@@ -123,8 +130,11 @@ class CompetitionRunner:
                 t0 = time.time()
                 try:
                     from ..backends.base import RuntimeConfig
-                    cfg = RuntimeConfig(model_path=artifact["local_path"], **cfg_base)
-                    start = await self.runtime.start(cfg, artifact_id=artifact["id"], timeout_s=480)
+                    # CRITICAL: route the shared runtime supervisor at THIS backend
+                    self.runtime.adapter = adapter
+                    self.runner.adapter = adapter
+                    cfg = RuntimeConfig(model_path=art_b["local_path"], **cfg_base)
+                    start = await self.runtime.start(cfg, artifact_id=art_b["id"], timeout_s=480)
                     if not start.get("ok"):
                         raise RuntimeError(f"start failed: {start.get('problems')}")
                     port = self.runtime.port
@@ -133,28 +143,30 @@ class CompetitionRunner:
                     for r in results:
                         r["backend_id"] = backend_id
                         r["ctx"] = ctx
-                        r["artifact"] = artifact["file_name"]
-                        r["artifact_sha256"] = artifact.get("sha256")
+                        r["artifact"] = art_b["file_name"]
+                        r["artifact_sha256"] = art_b.get("sha256")
                         r["backend_version"] = str(getattr(adapter.manifest, "executable_version", None))
                         r["backend_sha256"] = str(getattr(adapter.manifest, "executable_sha256", ""))[:16]
                         r["peak_vram_mib"] = peak_vram
-                        r["quant"] = artifact.get("quant")
+                        r["quant"] = art_b.get("quant")
                         r["config"] = cfg_base
                         r["wall_s"] = round(time.time() - t0, 1)
                         rows.append(r)
                 except Exception as e:
+                    err = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
                     rows.append({"backend_id": backend_id, "ctx": ctx,
-                                 "artifact": artifact["file_name"], "error": str(e)[:300]})
+                                 "artifact": art_b["file_name"], "error": err[:300]})
                     emit({"stage": "error", "backend": backend_id, "ctx": ctx,
-                          "error": str(e)[:200]})
+                          "error": err[:200]})
                 finally:
                     await self.runtime.stop()
 
-        # verdict per backend (aggregate over contexts) — honest: quality-gated
+        # verdict per backend (aggregate over contexts) — honest: quality-gated AND
+        # must contain an actual measured decode number (empty rows never count)
         verdicts: dict[str, Any] = {}
         for backend_id in backends:
             brows = [r for r in rows if r.get("backend_id") == backend_id and not r.get("error")
-                     and r.get("quality_ok") is not False]
+                     and r.get("quality_ok") is not False and r.get("decode_tps") is not None]
             if not brows:
                 verdicts[backend_id] = {"status": "no-valid-runs",
                                         "reason": "all trials failed or failed sanity checks"}

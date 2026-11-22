@@ -194,7 +194,9 @@ class LlamaCppAdapter(BackendAdapter):
             argv += ["--cache-ram", str(config.cache_ram_mib)]
         if config.mmproj_path and "--mmproj" in self.manifest.verified_flags:
             argv += ["--mmproj", str(Path(config.mmproj_path).resolve())]
-        argv += ["--jinja"] if "--jinja" in self.manifest.verified_flags else []
+        # NOTE: --jinja deliberately NOT default: with some chat templates (Inkling)
+        # it suppresses reasoning tokens from the stream entirely; llama.cpp's
+        # built-in template handling streams reasoning_content. Opt-in via extra_args.
         argv += list(config.extra_args)
         return argv
 

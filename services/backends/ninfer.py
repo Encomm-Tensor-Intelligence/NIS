@@ -144,6 +144,7 @@ class NInferAdapter(BackendAdapter):
             argv += ["--expert-cpu-threads", str(config.threads)]
         if config.parallel_slots > 1 and "--max-concurrency" in self._verified_flags:
             argv += ["--max-concurrency", str(config.parallel_slots)]
+        argv += list(config.extra_args)
         return argv
 
     async def start(self, config: RuntimeConfig, port: int) -> None:
