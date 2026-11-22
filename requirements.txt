@@ -1,0 +1,11 @@
+# NEXUS Inference Studio — control plane runtime dependencies
+# Pinned conservative versions; verified against Python 3.12.
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+httpx==0.28.1
+pydantic==2.10.6
+huggingface_hub==0.28.1
+psutil==6.1.1
+nvidia-ml-py==13.580.65  # NVML Python bindings (pynvml)
+sse-starlette==2.2.1
+python-multipart==0.0.20

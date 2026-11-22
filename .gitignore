@@ -1,0 +1,10 @@
+.venv/
+node_modules/
+apps/desktop/ui/dist/
+backend_store/llama.cpp/*/bin/
+models/
+data/
+logs/
+*.pyc
+__pycache/
+apps/desktop/src-tauri/target/

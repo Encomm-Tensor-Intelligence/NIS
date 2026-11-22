@@ -1,0 +1,859 @@
+"""NEXUS Inference Studio control plane.
+
+FastAPI app: REST + WS on 127.0.0.1 (loopback only by default), OpenAI-compatible
+/v1 proxy to the active backend, static UI serving for the packaged app.
+Nulls are returned for unknown predictions — never zeros (spec A6/B2).
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import os
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Optional
+
+import httpx
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from ..backends.llamacpp import LlamaCppAdapter
+from ..backends.base import RuntimeConfig, CompatStatus
+from ..control.db import DB, now_iso
+from ..control.runtime import RuntimeManager
+from ..hardware.profiler import scan as hw_scan
+from ..hub.catalog import Catalog
+from ..hub.downloads import DownloadManager
+from ..models.gguf import read_metadata, architecture_summary, expert_memory_split, GgufError
+from ..performance.memory_plan import memory_plan
+from ..performance.predictor import predict
+from ..performance.benchmarks import BenchmarkRunner
+from ..optimizer.tuner import AutoTuner
+from ..telemetry.collector import TelemetryCollector
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+log = logging.getLogger("nis.control")
+
+ROOT = Path(__file__).resolve().parents[2]
+DATA_DIR = Path(os.environ.get("NIS_DATA_DIR", ROOT / "data"))
+MODELS_DIR = Path(os.environ.get("NIS_MODELS_DIR", ROOT / "models"))
+BACKEND_EXE = os.environ.get(
+    "NIS_LLAMA_SERVER",
+    str(ROOT / "backend_store" / "llama.cpp" / "b12631" / "bin" / "llama-server.exe"),
+)
+CONTROL_PORT = int(os.environ.get("NIS_CONTROL_PORT", "7331"))
+UI_DIST = ROOT / "apps" / "desktop" / "ui" / "dist"
+
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+MODELS_DIR.mkdir(parents=True, exist_ok=True)
+
+db = DB(DATA_DIR / "nis.sqlite3")
+telemetry = TelemetryCollector()
+catalog = Catalog()
+downloads = DownloadManager(db, MODELS_DIR)
+
+app = FastAPI(title="NEXUS Inference Studio Control Plane", version="1.0.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://127.0.0.1:5173", "http://localhost:5173", f"http://127.0.0.1:{CONTROL_PORT}"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+_state: dict[str, Any] = {
+    "adapter": None,
+    "hardware": None,
+    "hardware_scanned_at": None,
+    "optimize_jobs": {},     # id -> asyncio.Task
+    "optimize_events": {},   # id -> last event
+    "bench_jobs": {},        # id -> asyncio.Task
+    "bench_progress": {},    # id -> dict
+}
+
+
+def get_adapter() -> LlamaCppAdapter:
+    a = _state["adapter"]
+    if a is None:
+        a = LlamaCppAdapter(BACKEND_EXE)
+        _state["adapter"] = a
+    return a
+
+
+runtime = RuntimeManager(None)  # adapter set at startup probe
+runner = BenchmarkRunner(None, telemetry, db)
+
+
+@app.on_event("startup")
+async def startup() -> None:
+    try:
+        adapter = get_adapter()
+        await adapter.probe()
+        runtime.adapter = adapter
+        runner.adapter = adapter
+    except Exception as e:
+        log.error("backend probe failed: %s", e)
+    # restore last hardware scan so estimator works before first scan in this process
+    last = db.get_json("hardware_last_scan")
+    if last:
+        _state["hardware"] = last.get("hardware")
+        _state["hardware_scanned_at"] = last.get("scanned_at")
+    downloads.restore()
+    await telemetry.start()
+
+
+@app.on_event("shutdown")
+async def shutdown() -> None:
+    await runtime.stop()
+    await telemetry.stop()
+
+
+# --------------------------------------------------------------------------
+# Schemas
+# --------------------------------------------------------------------------
+class StartRequest(BaseModel):
+    artifact_id: str
+    context_tokens: int = 8192
+    gpu_layers: int = 999
+    flash_attn: str = "auto"
+    kv_k: str = "auto"
+    kv_v: str = "auto"
+    threads: Optional[int] = None
+    batch: Optional[int] = None
+    ubatch: Optional[int] = None
+    parallel_slots: int = 1
+    cpu_moe: bool = False
+    n_cpu_moe: Optional[int] = None
+    moe_cache_mib: int = 0
+    moe_cache_cpu_share: float = 0.0
+    load_mode: Optional[str] = None
+    mmproj_path: Optional[str] = None
+
+
+class EstimateRequest(BaseModel):
+    artifact_id: str
+    backend_id: str = "llama.cpp"
+    context_capacity_tokens: int = 32768
+    planned_prompt_tokens: int = 4096
+    planned_output_tokens: int = 512
+    mode: str = "balanced"
+    settings: dict[str, Any] = Field(default_factory=dict)
+
+
+class DownloadRequest(BaseModel):
+    repo_id: str
+    file_name: str
+    revision: str = "main"
+    kind: str = "gguf"
+    expected_size: Optional[int] = None
+    sha256: Optional[str] = None
+
+
+class BenchmarkRequest(BaseModel):
+    artifact_id: str
+    config: dict[str, Any] = Field(default_factory=dict)
+    workloads: list[dict[str, int]] = Field(default_factory=lambda: [
+        {"prompt_tokens": 1024, "output_tokens": 256},
+    ])
+    repeats: int = 2
+    context_tokens: int = 4096
+
+
+class OptimizeRequest(BaseModel):
+    artifact_id: str
+    objective: str = "balanced"
+    context_tokens: int = 4096
+
+
+# --------------------------------------------------------------------------
+# Health / hardware / backends
+# --------------------------------------------------------------------------
+@app.get("/api/health")
+async def health() -> dict[str, Any]:
+    hw = _state["hardware"]
+    return {
+        "ok": True,
+        "app": "nis-control",
+        "backend": runtime.adapter.manifest.executable_version if runtime.adapter else None,
+        "backend_ready": runtime.state == "ready",
+        "runtime": runtime.status(),
+        "hardware_scanned": hw is not None,
+        "models_dir": str(MODELS_DIR),
+    }
+
+
+@app.get("/api/hardware")
+async def get_hardware() -> dict[str, Any]:
+    if _state["hardware"] is None:
+        return {"scanned": False, "message": "run POST /api/hardware/scan"}
+    return {"scanned": True, "scanned_at": _state["hardware_scanned_at"], **_state["hardware"]}
+
+
+@app.post("/api/hardware/scan")
+async def scan_hardware() -> dict[str, Any]:
+    rep = hw_scan()
+    _state["hardware"] = rep.__dict__
+    _state["hardware"] = {**rep.__dict__, "gpus": [g.__dict__ for g in rep.gpus]}
+    _state["hardware_scanned_at"] = now_iso()
+    fp_src = json.dumps({k: str(v) for k, v in _state["hardware"].items()}, sort_keys=True)
+    fp = hashlib.sha256(fp_src.encode()).hexdigest()[:16]
+    db.set_json("hardware_last_scan", {"hardware": _state["hardware"],
+                                       "scanned_at": _state["hardware_scanned_at"],
+                                       "fingerprint": fp})
+    db.exec("INSERT OR REPLACE INTO hardware_fingerprints(id,fingerprint,scanned_at) VALUES(?,?,?)",
+            (fp, fp_src[:2000], _state["hardware_scanned_at"]))
+    return {"scanned": True, "fingerprint": fp, "scanned_at": _state["hardware_scanned_at"],
+            **_state["hardware"]}
+
+
+@app.get("/api/backends")
+async def backends() -> list[dict[str, Any]]:
+    a = runtime.adapter
+    if a is None:
+        return [{"backend_id": "llama.cpp", "present": False, "reason": f"executable not found: {BACKEND_EXE}"}]
+    m = a.manifest
+    return [{
+        "backend_id": "llama.cpp", "present": True,
+        "version": m.executable_version, "build": m.build, "commit": m.commit,
+        "executable": BACKEND_EXE, "sha256": m.executable_sha256,
+        "formats": m.formats, "modalities": m.modalities,
+        "verified_flags": m.verified_flags,
+        "tuning_dimensions": [d.__dict__ for d in a.tuning_dimensions()],
+        "notes": m.notes,
+        "status": "READY",
+    }]
+
+
+# --------------------------------------------------------------------------
+# Catalog + downloads + local models
+# --------------------------------------------------------------------------
+@app.get("/api/catalog/search")
+async def catalog_search(q: str | None = None, limit: int = 30, sort: str = "downloads",
+                         trending: bool = False, author: str | None = None) -> dict[str, Any]:
+    rows = catalog.search_models(query=q, limit=limit, sort=sort, trending=trending, author=author)
+    return {"query": q, "count": len([r for r in rows if "repo_id" in r]), "results": rows}
+
+
+@app.get("/api/catalog/models/{repo_id:path}")
+async def catalog_model(repo_id: str) -> dict[str, Any]:
+    return catalog.model_detail(repo_id)
+
+
+@app.get("/api/models/local")
+async def local_models() -> list[dict[str, Any]]:
+    rows = db.query("SELECT * FROM model_artifacts ORDER BY added_at DESC")
+    for r in rows:
+        p = Path(r["local_path"])
+        r["present"] = p.is_file()
+        if r["present"]:
+            insp = inspect_artifact(r["local_path"])
+            r["inspection"] = insp
+    return rows
+
+
+def inspect_artifact(path: str) -> dict[str, Any]:
+    try:
+        gg = read_metadata(path)
+    except GgufError as e:
+        return {"error": str(e)}
+    summary = architecture_summary(gg.kv)
+    split = expert_memory_split(gg)
+    kv = gg.kv
+    n_params = None
+    total_bytes = split.get("total_bytes_est")
+    # parameter count from real tensor data would need dims*count; GGUF general.parameter_count may exist
+    if "general.parameter_count" in kv:
+        n_params = int(kv["general.parameter_count"])
+    return {
+        "path": path,
+        "file_size_bytes": Path(path).stat().st_size,
+        "gguf_version": gg.version,
+        "arch": summary["arch"],
+        "model_name": kv.get("general.name"),
+        "size_label": kv.get("general.size_label"),
+        "quant": str(kv.get("general.file_type")),
+        "context_train": summary["context_length_train"],
+        "n_tensors": gg.tensor_count,
+        "is_moe": summary["expert_count"] is not None,
+        "n_experts": summary["expert_count"],
+        "n_experts_active": summary["expert_used_count"],
+        "n_params": n_params,
+        "expert_bytes_est_mib": round(split["expert_bytes_est"] / 1048576, 1),
+        "non_expert_bytes_est_mib": round(split["non_expert_bytes_est"] / 1048576, 1),
+        "has_vision_metadata": summary["has_vision"],
+        "loop_layers": summary["layer_loop_count"],
+        "kv_facts": {
+            "head_count": summary["head_count"],
+            "head_count_kv": summary["head_count_kv"],
+            "key_length": summary["key_length"],
+            "value_length": summary["value_length"],
+            "sliding_window": summary["sliding_window"],
+        },
+    }
+
+
+def register_artifact(path: Path, source: str = "import", repo_id: str | None = None,
+                      revision: str | None = None, sha256: str | None = None,
+                      kind: str = "gguf") -> str:
+    aid = hashlib.sha256(str(path).encode()).hexdigest()[:12]
+    sha = sha256
+    if sha is None and path.is_file() and path.stat().st_size < 8 << 30:
+        h = hashlib.sha256()
+        with path.open("rb") as f:
+            for chunk in iter(lambda: f.read(1 << 22), b""):
+                h.update(chunk)
+        sha = h.hexdigest()
+    insp = inspect_artifact(str(path))
+    db.exec(
+        """INSERT INTO model_artifacts(id,repo_id,revision,file_name,local_path,size_bytes,sha256,quant,arch,ctx_train,is_moe,source,artifact_kind,added_at,notes)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(id) DO UPDATE SET sha256=excluded.sha256, quant=excluded.quant,
+             arch=excluded.arch, size_bytes=excluded.size_bytes""",
+        (aid, repo_id, revision, path.name, str(path),
+         path.stat().st_size if path.is_file() else None, sha,
+         insp.get("quant"), insp.get("arch"), insp.get("context_train"),
+         1 if insp.get("is_moe") else 0, source, kind, now_iso(),
+         json.dumps({k: v for k, v in insp.items() if k not in ("path",)})[:1500]))
+    return aid
+
+
+def get_artifact(artifact_id: str) -> dict[str, Any]:
+    rows = db.query("SELECT * FROM model_artifacts WHERE id=?", (artifact_id,))
+    if not rows:
+        raise HTTPException(404, f"artifact {artifact_id} not found")
+    art = rows[0]
+    if not Path(art["local_path"]).is_file():
+        raise HTTPException(410, f"artifact file missing: {art['local_path']}")
+    return art
+
+
+@app.post("/api/models/local/import")
+async def import_model(request: Request) -> dict[str, Any]:
+    body = await request.json()
+    path = Path(body.get("path", ""))
+    if not path.is_file() or path.suffix.lower() != ".gguf":
+        raise HTTPException(400, "path must be an existing .gguf file")
+    aid = register_artifact(path, source="import")
+    return {"artifact_id": aid, **inspect_artifact(str(path))}
+
+
+@app.delete("/api/models/local/{artifact_id}")
+async def delete_model(artifact_id: str, delete_file: bool = True) -> dict[str, Any]:
+    art = get_artifact(artifact_id)
+    if art["source"] == "import" and delete_file:
+        raise HTTPException(403, "user-imported files are never auto-deleted; remove manually or pass confirm=true")
+    if delete_file:
+        p = Path(art["local_path"])
+        if p.is_file() and MODELS_DIR.resolve() in p.resolve().parents:
+            p.unlink()
+    db.exec("DELETE FROM model_artifacts WHERE id=?", (artifact_id,))
+    return {"deleted": artifact_id, "file_deleted": delete_file}
+
+
+@app.post("/api/downloads")
+async def start_download(req: DownloadRequest) -> dict[str, Any]:
+    detail = catalog.model_detail(req.repo_id, req.revision)
+    if "error" in detail:
+        raise HTTPException(400, detail["error"])
+    match = [f for f in detail["gguf_files"] if f["name"] == req.file_name]
+    if not match:
+        raise HTTPException(404, f"file {req.file_name} not in repo; gguf files: {[f['name'] for f in detail['gguf_files']][:20]}")
+    expected = req.expected_size or match[0]["size"]
+    url = catalog.download_url(req.repo_id, req.file_name, req.revision)
+    job_id = uuid.uuid4().hex[:12]
+    job = downloads.enqueue(job_id, req.repo_id, req.file_name, req.revision, url=url,
+                            expected_size=expected, kind=req.kind,
+                            sha256_expected=(match[0]["lfs_sha256"] or req.sha256))
+    return {"job": job.snapshot()}
+
+
+@app.get("/api/downloads")
+async def list_downloads() -> dict[str, Any]:
+    return {"jobs": downloads.list(), "disk": downloads.disk_usage()}
+
+
+@app.post("/api/downloads/{job_id}/pause")
+async def pause_download(job_id: str) -> dict[str, Any]:
+    j = downloads.get(job_id)
+    if not j:
+        raise HTTPException(404, "unknown job")
+    j.pause()
+    return {"ok": True, "job": j.snapshot()}
+
+
+@app.post("/api/downloads/{job_id}/resume")
+async def resume_download(job_id: str) -> dict[str, Any]:
+    j = downloads.get(job_id)
+    if not j:
+        raise HTTPException(404, "unknown job")
+    j.resume()
+    return {"ok": True, "job": j.snapshot()}
+
+
+@app.post("/api/downloads/{job_id}/cancel")
+async def cancel_download(job_id: str) -> dict[str, Any]:
+    j = downloads.get(job_id)
+    if not j:
+        raise HTTPException(404, "unknown job")
+    j.cancel()
+    return {"ok": True, "job": j.snapshot()}
+
+
+async def _on_download_finished(job) -> None:
+    if job.kind == "gguf":
+        aid = register_artifact(job.dest_path, source="download", repo_id=job.repo_id,
+                                revision=job.revision, sha256=job.sha256_expected)
+        job.artifact_id = aid
+
+
+downloads.on_finished = _on_download_finished
+
+
+# --------------------------------------------------------------------------
+# Runtime
+# --------------------------------------------------------------------------
+@app.post("/api/runtime/start")
+async def runtime_start(req: StartRequest) -> dict[str, Any]:
+    art = get_artifact(req.artifact_id)
+    cfg = RuntimeConfig(
+        model_path=art["local_path"], context_tokens=req.context_tokens,
+        gpu_layers=req.gpu_layers, flash_attn=req.flash_attn, kv_k=req.kv_k, kv_v=req.kv_v,
+        threads=req.threads, batch=req.batch, ubatch=req.ubatch, parallel_slots=req.parallel_slots,
+        cpu_moe=req.cpu_moe, n_cpu_moe=req.n_cpu_moe, moe_cache_mib=req.moe_cache_mib,
+        moe_cache_cpu_share=req.moe_cache_cpu_share, load_mode=req.load_mode,
+        mmproj_path=req.mmproj_path)
+    res = await runtime.start(cfg, artifact_id=req.artifact_id)
+    if not res.get("ok"):
+        raise HTTPException(502, detail=res)
+    return res
+
+
+@app.post("/api/runtime/stop")
+async def runtime_stop() -> dict[str, Any]:
+    return await runtime.stop()
+
+
+@app.get("/api/runtime/status")
+async def runtime_status() -> dict[str, Any]:
+    st = runtime.status()
+    if runtime.adapter is not None and runtime.state == "ready":
+        st["backend_health"] = await runtime.adapter.health()
+        st["backend_metrics"] = await runtime.adapter.parse_metrics()
+        st["logs_tail"] = await runtime.adapter.tail_logs(30)
+    return st
+
+
+# --------------------------------------------------------------------------
+# Compatibility
+# --------------------------------------------------------------------------
+@app.get("/api/models/{artifact_id}/compat")
+async def model_compat(artifact_id: str) -> dict[str, Any]:
+    art = get_artifact(artifact_id)
+    a = runtime.adapter
+    if a is None:
+        return {"artifact_id": artifact_id, "backend": None, "status": "UNKNOWN",
+                "reason": f"backend executable missing: {BACKEND_EXE}"}
+    insp = await a.inspect_model(art["local_path"])
+    gpu = None
+    if _state["hardware"]:
+        gpus = _state["hardware"].get("gpus") or []
+        if gpus:
+            gpu = gpus[0]
+    cfg_probe = {"context_tokens": 8192, "kv_k": "auto", "kv_v": "auto", "moe_cache_mib": 0}
+    try:
+        gg = read_metadata(art["local_path"])
+        plan = memory_plan(gg, cfg_probe,
+                           gpu["vram_total_mib"] if gpu else None,
+                           gpu["vram_free_mib"] if gpu else None,
+                           _state["hardware"].get("ram_available_mib") if _state["hardware"] else None)
+    except GgufError:
+        plan = {"feasibility": "UNKNOWN", "warnings": ["GGUF unreadable"]}
+    return {"artifact_id": artifact_id, "backend": a.manifest.executable_version,
+            "compat": insp.__dict__, "memory_plan_preview": plan}
+
+
+# --------------------------------------------------------------------------
+# What-if estimator
+# --------------------------------------------------------------------------
+@app.post("/api/estimate")
+async def estimate(req: EstimateRequest) -> dict[str, Any]:
+    art = get_artifact(req.artifact_id)
+    s = req.settings or {}
+    cfg = {
+        "context_tokens": req.context_capacity_tokens,
+        "kv_k": s.get("kv_k", "auto"), "kv_v": s.get("kv_v", "auto"),
+        "moe_cache_mib": s.get("expert_cache_mib", 0) or 0,
+        "cpu_moe": bool(s.get("cpu_moe", False)),
+        "n_cpu_moe": s.get("n_cpu_moe"),
+        "parallel_slots": s.get("parallel_slots", 1) or 1,
+        "ubatch": s.get("ubatch", 512),
+        "vram_reserve_mib": s.get("vram_reserve_mib"),
+    }
+    gpu = None
+    ram_avail = None
+    if _state["hardware"]:
+        gpus = _state["hardware"].get("gpus") or []
+        gpu = gpus[0] if gpus else None
+        ram_avail = _state["hardware"].get("ram_available_mib")
+    else:
+        try:
+            import psutil as _ps
+            ram_avail = int(_ps.virtual_memory().available / 1048576)
+        except Exception:
+            pass
+    try:
+        gg = read_metadata(art["local_path"])
+        plan = memory_plan(gg, cfg,
+                           gpu["vram_total_mib"] if gpu else None,
+                           gpu["vram_free_mib"] if gpu else None, ram_avail)
+    except GgufError as e:
+        return {"can_run": None, "reason": f"GGUF unreadable: {e}", "requires_restart": True,
+                "provenance": "uncalibrated",
+                "predictions": {k: None for k in ("prefill_tps", "decode_tps", "ttft_seconds", "peak_vram_mib", "peak_ram_mib", "prefill_time_seconds")},
+                "ranges": None, "calibration_fingerprint": None,
+                "warnings": ["Run hardware scan and baseline benchmark first"]}
+
+    # calibrated prediction from benchmark history (same artifact + backend)
+    rows = db.query(
+        "SELECT * FROM benchmarks WHERE artifact_id=? AND backend_id=? AND error IS NULL AND quality_ok=1",
+        (req.artifact_id, req.backend_id))
+    predictions: dict[str, Any] = {}
+    ranges: dict[str, Any] | None = None
+    warnings: list[str] = []
+    fingerprint = None
+    if rows:
+        brs = []
+        for r in rows:
+            cj = json.loads(r["config_json"])
+            brs.append({
+                "prompt_tokens": r["prompt_tokens"],
+                "context_tokens": cj.get("context_tokens"),
+                "decode_tps": r["decode_tps"], "prefill_tps": r["prefill_tps"], "ttft_ms": r["ttft_ms"],
+            })
+        by_ctx = predict("prompt_tokens", req.planned_prompt_tokens, brs)
+        if by_ctx:
+            predictions["decode_tps"] = (by_ctx.get("decode_tps") or {}).get("value")
+            predictions["prefill_tps"] = (by_ctx.get("prefill_tps") or {}).get("value")
+            ttft_val = (by_ctx.get("ttft_ms") or {}).get("value")
+            predictions["ttft_seconds"] = round(ttft_val / 1000.0, 3) if ttft_val else None
+            ranges = {k: {"observed": v.get("observed_range"), "provenance": v.get("provenance")}
+                      for k, v in by_ctx.items()}
+            fingerprint = hashlib.sha256(json.dumps([[r["id"], r["decode_tps"]] for r in rows]).encode()).hexdigest()[:12]
+            prov = (by_ctx.get("decode_tps") or {}).get("provenance")
+            if prov and "extrapolated" in prov:
+                warnings.append("outside measured prompt-length domain: extrapolation, low confidence")
+        else:
+            warnings.append("benchmark rows exist but none usable for this prompt length")
+    else:
+        warnings.append("No local benchmark yet: performance predictions unavailable (null), run a benchmark")
+
+    if predictions.get("prefill_tps") and req.planned_prompt_tokens:
+        predictions["prefill_time_seconds"] = round(req.planned_prompt_tokens / predictions["prefill_tps"], 2)
+    if not predictions:
+        predictions = {k: None for k in ("prefill_tps", "decode_tps", "ttft_seconds", "peak_vram_mib", "peak_ram_mib", "prefill_time_seconds")}
+    for k in ("peak_vram_mib", "peak_ram_mib"):
+        predictions.setdefault(k, None)
+
+    can_run = None if plan.get("feasibility") == "UNKNOWN" else (plan.get("feasibility") == "FITS_PREDICTED")
+    reason = plan.get("warnings") or ["fit computed from tensor metadata + hardware scan"]
+    if plan.get("feasibility") == "NEEDS_MORE_MEMORY":
+        warnings.insert(0, "predicted VRAM exceeds dedicated memory: reduce context/KV/expert cache or offload")
+    return {
+        "can_run": can_run,
+        "reason": reason,
+        "requires_restart": True,
+        "provenance": "calibrated" if rows else "uncalibrated",
+        "predictions": predictions,
+        "ranges": ranges,
+        "calibration_fingerprint": fingerprint,
+        "warnings": warnings,
+        "memory_plan": plan,
+        "hardware_free_vram_mib": gpu.get("vram_free_mib") if gpu else None,
+    }
+
+
+# --------------------------------------------------------------------------
+# Benchmarks
+# --------------------------------------------------------------------------
+@app.post("/api/benchmarks")
+async def start_benchmark(req: BenchmarkRequest) -> dict[str, Any]:
+    art = get_artifact(req.artifact_id)
+    job_id = uuid.uuid4().hex[:12]
+    task = asyncio.get_event_loop().create_task(_bench_task(job_id, art, req))
+    _state["bench_jobs"][job_id] = task
+    _state["bench_progress"][job_id] = {"status": "starting"}
+    return {"benchmark_id": job_id, "status": "started"}
+
+
+async def _bench_task(job_id: str, art: dict[str, Any], req: BenchmarkRequest) -> None:
+    prog = _state["bench_progress"][job_id]
+    t0 = time.time()
+    try:
+        prog["status"] = "loading"
+        cfg = RuntimeConfig(model_path=art["local_path"], context_tokens=req.context_tokens, **(req.config or {}))
+        start = await runtime.start(cfg, artifact_id=art["id"], timeout_s=420)
+        if not start.get("ok"):
+            prog.update({"status": "error", "error": start.get("problems"), "logs": start.get("logs")})
+            db.exec("INSERT INTO benchmarks(id,artifact_id,backend_id,backend_build,config_json,workload_json,fingerprint,quality_ok,error,started_at,finished_at,provenance) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (job_id, art["id"], "llama.cpp", runtime.adapter.manifest.build,
+                     json.dumps(req.config or {}), json.dumps(req.workloads), "n/a", 0,
+                     str(start.get("problems"))[:400], now_iso(), now_iso(), "measured"))
+            return
+        prog["status"] = "running"
+        port = runtime.port
+
+        async def cb(e):
+            prog.update({"status": "running", "progress": e})
+
+        results = await runner.run_suite(port, req.workloads, repeats=req.repeats, progress_cb=cb)
+        # peak memory during the run
+        peak_vram = await runner._peak_vram()
+        import psutil as _ps
+        peak_ram = int(_ps.Process().memory_info().rss / 1048576)
+        hw = _state["hardware"]
+        fp = str(hw.get("cpu_model")) + "|" + str(hw.get("gpus", [{}])[0].get("name") if hw and hw.get("gpus") else "?") + "|" + str(runtime.adapter.manifest.build)
+        agg = {"status": "done"}
+        for r in results:
+            bid = uuid.uuid4().hex[:12]
+            db.exec("""INSERT INTO benchmarks(id,artifact_id,backend_id,backend_build,config_json,workload_json,fingerprint,
+                       prefill_tps,decode_tps,ttft_ms,e2e_tps,prompt_tokens,output_tokens,peak_vram_mib,peak_ram_mib,
+                       repeats,p10_decode,p90_decode,p10_prefill,p90_prefill,quality_ok,started_at,finished_at,provenance)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (bid, art["id"], "llama.cpp", runtime.adapter.manifest.build,
+                     json.dumps({**req.config, "context_tokens": req.context_tokens}),
+                     json.dumps(r), fp,
+                     r.get("prefill_tps"), r.get("decode_tps"), r.get("ttft_ms"), r.get("e2e_tps"),
+                     r.get("prompt_tokens"), r.get("output_tokens"), peak_vram, peak_ram,
+                     r.get("repeats_ok"), r.get("p10_decode"), r.get("p90_decode"),
+                     r.get("p10_prefill"), r.get("p90_prefill"),
+                     1 if r.get("quality_ok") else 0, now_iso(), now_iso(),
+                     r.get("provenance") or "client-boundaries"))
+        agg["results"] = results
+        agg["peak_vram_mib"] = peak_vram
+        prog.update(agg)
+    except Exception as e:
+        log.exception("benchmark failed")
+        prog.update({"status": "error", "error": str(e)[:400]})
+    finally:
+        await runtime.stop()
+        prog["wall_s"] = round(time.time() - t0, 1)
+
+
+@app.get("/api/benchmarks")
+async def list_benchmarks(artifact_id: str | None = None) -> list[dict[str, Any]]:
+    if artifact_id:
+        return db.query("SELECT * FROM benchmarks WHERE artifact_id=? ORDER BY started_at DESC", (artifact_id,))
+    return db.query("SELECT * FROM benchmarks ORDER BY started_at DESC LIMIT 200")
+
+
+@app.get("/api/benchmarks/{job_id}")
+async def benchmark_status(job_id: str) -> dict[str, Any]:
+    prog = _state["bench_progress"].get(job_id)
+    if prog:
+        return {"job": job_id, **prog}
+    rows = db.query("SELECT * FROM benchmarks WHERE id=?", (job_id,))
+    if rows:
+        return {"job": job_id, "status": "done", "row": rows[0]}
+    raise HTTPException(404, "unknown benchmark id")
+
+
+# --------------------------------------------------------------------------
+# Optimizer
+# --------------------------------------------------------------------------
+@app.post("/api/optimize")
+async def start_optimize(req: OptimizeRequest) -> dict[str, Any]:
+    art = get_artifact(req.artifact_id)
+    job_id = uuid.uuid4().hex[:12]
+    tuner = AutoTuner(runner, runtime, runtime.adapter, db, art["local_path"], art["id"],
+                      is_moe=bool(art.get("is_moe")))
+    task = asyncio.get_event_loop().create_task(
+        tuner.run(objective=req.objective, progress_cb=None))
+    _state["optimize_jobs"][job_id] = {"task": task, "tuner": tuner, "artifact_id": req.artifact_id,
+                                       "objective": req.objective}
+    return {"optimize_id": job_id, "status": "started",
+            "note": "bounded trials; UI stays interactive; cancel via /api/optimize/{id}/cancel"}
+
+
+@app.get("/api/optimize/{job_id}")
+async def optimize_status(job_id: str) -> dict[str, Any]:
+    j = _state["optimize_jobs"].get(job_id)
+    if not j:
+        raise HTTPException(404, "unknown optimize job")
+    done = j["task"].done()
+    out = {"job_id": job_id, "done": done, "events": j["tuner"].events[-50:]}
+    if done:
+        try:
+            out["result"] = j["task"].result()
+            # save winner as a profile keyed by fingerprint
+            r = out["result"]
+            if r.get("ok") and r.get("winner") and r["winner"].get("config"):
+                pid = uuid.uuid4().hex[:12]
+                now = now_iso()
+                db.exec("""INSERT INTO profiles(id,name,artifact_id,backend_id,backend_build,config_json,fingerprint,objective,created_at,updated_at,validation_state,benchmark_id)
+                            VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (pid, f"opt-{j['objective']}-{now}", j["artifact_id"], "llama.cpp",
+                         runtime.adapter.manifest.build, json.dumps(r["winner"]["config"]),
+                         "hw-fingerprint-pending", j["objective"], now, now,
+                         "validated" if r["winner"].get("verified") else "unvalidated", None))
+                out["profile_id"] = pid
+        except Exception as e:
+            out["error"] = str(e)[:400]
+    return out
+
+
+@app.post("/api/optimize/{job_id}/cancel")
+async def optimize_cancel(job_id: str) -> dict[str, Any]:
+    j = _state["optimize_jobs"].get(job_id)
+    if not j:
+        raise HTTPException(404, "unknown optimize job")
+    j["tuner"].cancel = True
+    return {"ok": True, "cancelling": True}
+
+
+@app.post("/api/profiles/{profile_id}/apply")
+async def apply_profile(profile_id: str) -> dict[str, Any]:
+    rows = db.query("SELECT * FROM profiles WHERE id=?", (profile_id,))
+    if not rows:
+        raise HTTPException(404, "unknown profile")
+    p = rows[0]
+    cfgj = json.loads(p["config_json"])
+    art_id = p["artifact_id"]
+    art = get_artifact(art_id)
+    cfg = RuntimeConfig(model_path=art["local_path"], context_tokens=cfgj.get("context_tokens", 4096),
+                        **{k: v for k, v in cfgj.items() if k != "context_tokens"})
+    res = await runtime.start(cfg, artifact_id=art_id)
+    return {"applied": profile_id, **res}
+
+
+@app.get("/api/profiles")
+async def list_profiles() -> list[dict[str, Any]]:
+    return db.query("SELECT * FROM profiles ORDER BY updated_at DESC")
+
+
+# --------------------------------------------------------------------------
+# Telemetry + events
+# --------------------------------------------------------------------------
+@app.get("/api/telemetry/current")
+async def telemetry_current() -> dict[str, Any]:
+    return telemetry.snapshot()
+
+
+@app.get("/api/telemetry/history")
+async def telemetry_history(signal: str, points: int = 600) -> dict[str, Any]:
+    h = telemetry.history(signal, points)
+    if h is None:
+        raise HTTPException(404, f"unknown signal {signal}")
+    return h
+
+
+@app.websocket("/api/events")
+async def events_ws(ws: WebSocket) -> None:
+    await ws.accept()
+    q = telemetry.subscribe()
+    try:
+        await ws.send_json({"type": "hello", "note": "typed telemetry frames; null = unavailable"})
+        while True:
+            try:
+                payload = await asyncio.wait_for(q.get(), timeout=15)
+                await ws.send_json(payload)
+            except asyncio.TimeoutError:
+                await ws.send_json({"type": "ping", "timestamp": time.time()})
+    except WebSocketDisconnect:
+        pass
+    finally:
+        telemetry.unsubscribe(q)
+
+
+# --------------------------------------------------------------------------
+# Diagnostics
+# --------------------------------------------------------------------------
+@app.get("/api/diagnostics/export")
+async def diagnostics_export() -> dict[str, Any]:
+    hw = _state["hardware"] or {}
+    diag = {
+        "generated_at": now_iso(),
+        "app": "nis-control 1.0.0",
+        "backend": {
+            "id": "llama.cpp",
+            "version": runtime.adapter.manifest.executable_version if runtime.adapter else None,
+            "build": runtime.adapter.manifest.build if runtime.adapter else None,
+            "sha256": runtime.adapter.manifest.executable_sha256 if runtime.adapter else None,
+        },
+        "hardware": {k: hw.get(k) for k in ("os_name", "os_build", "cpu_model", "ram_total_mib",
+                                            "gpus", "cuda_driver_version")},
+        "models": db.query("SELECT id,repo_id,file_name,size_bytes,quant,arch,source FROM model_artifacts"),
+        "benchmarks_summary": db.query(
+            "SELECT artifact_id,count(*) n,max(decode_tps) best_decode,max(prefill_tps) best_prefill FROM benchmarks GROUP BY artifact_id"),
+        "runtime": runtime.status(),
+        "redaction_note": "paths are workspace-relative names only; no prompts are stored in diagnostics",
+    }
+    return diag
+
+
+# --------------------------------------------------------------------------
+# OpenAI-compatible proxy (loopback)
+# --------------------------------------------------------------------------
+@app.get("/v1/models")
+async def v1_models() -> dict[str, Any]:
+    if runtime.state != "ready":
+        return {"object": "list", "data": [], "note": "no model loaded"}
+    return {
+        "object": "list",
+        "data": [{"id": "nis-active", "object": "model", "owned_by": "nis",
+                  "meta": {"artifact_id": runtime.artifact_id, "port": runtime.port}}],
+    }
+
+
+async def _proxy_stream(request: Request, path: str, body: dict[str, Any]) -> StreamingResponse:
+    if runtime.state != "ready" or runtime.port is None:
+        raise HTTPException(503, "no model loaded; start one via /api/runtime/start")
+    base = f"http://127.0.0.1:{runtime.port}"
+    body.setdefault("stream", False)
+    if body.get("stream"):
+        async def gen():
+            async with httpx.AsyncClient(timeout=httpx.Timeout(connect=10, read=None, write=10, pool=10)) as client:
+                async with client.stream("POST", base + path, json=body) as r:
+                    if r.status_code != 200:
+                        yield f"data: {json.dumps({'error': (await r.aread()).decode('utf-8','replace')[:300]})}\n\n".encode()
+                        return
+                    async for chunk in r.aiter_bytes():
+                        yield chunk
+                yield b"data: [DONE]\n\n"
+        return StreamingResponse(gen(), media_type="text/event-stream")
+    async with httpx.AsyncClient(timeout=httpx.Timeout(connect=10, read=600, write=10, pool=10)) as client:
+        r = await client.post(base + path, json=body)
+        return JSONResponse(status_code=r.status_code, content=r.json())
+
+
+@app.post("/v1/chat/completions")
+async def v1_chat(request: Request) -> Any:
+    body = await request.json()
+    return await _proxy_stream(request, "/v1/chat/completions", body)
+
+
+@app.post("/v1/completions")
+async def v1_completions(request: Request) -> Any:
+    body = await request.json()
+    return await _proxy_stream(request, "/v1/completions", body)
+
+
+# --------------------------------------------------------------------------
+# Static UI (packaged mode)
+# --------------------------------------------------------------------------
+if UI_DIST.is_dir():
+    app.mount("/ui", StaticFiles(directory=str(UI_DIST), html=True), name="ui")
+
+    @app.get("/")
+    async def root_index():
+        return FileResponse(str(UI_DIST / "index.html"))
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="127.0.0.1", port=CONTROL_PORT, log_level="info")
