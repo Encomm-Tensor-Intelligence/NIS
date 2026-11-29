@@ -24,10 +24,11 @@ os.environ.setdefault("NIS_DATA_DIR", str(_data_dir()))
 
 
 def main() -> None:
-    import uvicorn
-    from services.control.main import app, CONTROL_PORT
+    # One code path for "run until stopped" (clean shutdown, parent watch) for the packaged
+    # executable and for `python -m services.control.main` alike.
+    from services.control.main import serve
 
-    uvicorn.run(app, host="127.0.0.1", port=CONTROL_PORT, log_level="info")
+    serve()
 
 
 if __name__ == "__main__":

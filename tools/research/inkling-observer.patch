@@ -1,0 +1,256 @@
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -27,6 +27,8 @@
+ 
+ #include <algorithm>
+ #include <cassert>
++#include <cstdio>
++#include <cstdlib>
+ #include <cfloat>
+ #include <cstdint>
+ #include <cstring>
+@@ -2251,6 +2253,16 @@
+         ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
+     }
+ 
++    if (getenv("NIS_MOE_OBSERVER")) {
++        for (const auto & [name, t] : tensors_by_name) {
++            auto * buf = t->view_src ? t->view_src->buffer : t->buffer;
++            fprintf(stderr, "NIS_WEIGHT %s %zu %d %s\n", name.c_str(), ggml_nbytes(t),
++                    buf ? int(ggml_backend_buffer_is_host(buf)) : -1,
++                    buf ? ggml_backend_buffer_name(buf) : "unallocated");
++        }
++        fprintf(stderr, "NIS_WEIGHTS_END %zu\n", tensors_by_name.size());
++    }
++
+     load_tensors_hadamard();
+ 
+     return true;
+--- a/common/fit.cpp
++++ b/common/fit.cpp
+@@ -8,6 +8,8 @@
+ #include "../src/llama-ext.h"
+ 
+ #include <array>
++#include <cstdlib>
++#include <cstdio>
+ #include <cassert>
+ #include <stdexcept>
+ #include <cinttypes>
+@@ -1000,6 +1002,9 @@
+         status = COMMON_PARAMS_FIT_STATUS_ERROR;
+     }
+     const int64_t t1_us = llama_time_us();
++    if (getenv("NIS_MOE_OBSERVER")) {
++        fprintf(stderr, "NIS_FIT %s\n", status == COMMON_PARAMS_FIT_STATUS_SUCCESS ? "success" : "rejected");
++    }
+     LOG_TRC("%s: fitting params to free memory took %.2f seconds\n", __func__, (t1_us - t0_us) * 1e-6);
+     return status;
+ }
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1,4 +1,6 @@
+ #include "llama-context.h"
++#include <cstdlib>
++#include <cstdio>
+ 
+ #include "ggml.h"
+ #include "llama-arch.h"
+@@ -606,11 +608,21 @@
+             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
+         }
+ 
++        if (!model.no_alloc() && getenv("NIS_MOE_OBSERVER")) {
++            fprintf(stderr, "NIS_CACHE_BEGIN %zu %.6f\n", size_t(cparams.moe_cache_size), double(cparams.moe_cache_cpu_share));
++        }
+         if (cparams.moe_cache_size > 0) {
+             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
+         }
++        if (!model.no_alloc() && getenv("NIS_MOE_OBSERVER")) {
++            fprintf(stderr, "NIS_CACHE_END\n");
++        }
+ 
+         sched_reserve();
++        if (!model.no_alloc() && getenv("NIS_MOE_OBSERVER")) {
++            fprintf(stderr, "NIS_CONTEXT %u %u %u %d %d %s %s\n", cparams.n_ctx, cparams.n_ctx_seq, cparams.n_seq_max,
++                    int(cparams.kv_unified), int(cparams.flash_attn), ggml_type_name(params.type_k), ggml_type_name(params.type_v));
++        }
+ 
+         if (!cparams.flash_attn) {
+             if (ggml_is_quantized(params.type_v)) {
+@@ -3112,6 +3124,9 @@
+         set_n_threads_fn.second(set_n_threads_fn.first, n_threads);
+     }
+ 
++    if (getenv("NIS_MOE_PROFILE")) {
++        fprintf(stderr, "NIS_GRAPH %d\n", int(batched));
++    }
+     copy_experts.reset();
+ 
+     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -1,3 +1,5 @@
++#include <cstdio>
++#include <cstdlib>
+ #include "llama-kv-cache.h"
+ 
+ #include "llama-impl.h"
+@@ -277,6 +279,9 @@
+     for (auto & [buft, ctx] : ctx_map) {
+         ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
+ 
++        if (!model.no_alloc() && getenv("NIS_MOE_OBSERVER")) {
++            fprintf(stderr, "NIS_KV %s %zu\n", ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf));
++        }
+         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+     }
+ 
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -624,6 +624,14 @@
+             if (d.host_bytes == 0) {
+                 continue;
+             }
++            if (!no_alloc && getenv("NIS_MOE_OBSERVER")) {
++                fprintf(stderr, "NIS_CACHE_DEVICE %s %zu\n", ggml_backend_buft_name(d.buft), d.buf_size);
++                for (const group & g : groups) {
++                    if (g.id == (int32_t) id) {
++                        fprintf(stderr, "NIS_CACHE_GROUP %zu %d %s\n", g.layers.size(), g.n_slots, ggml_type_name(g.ref.back()->type));
++                    }
++                }
++            }
+             LLAMA_LOG_INFO("%s: %10s MoE cache size = %8.2f MiB for %.2f MiB of host experts, %.0f%% of the misses on the CPU\n", __func__,
+                 ggml_backend_buft_name(d.buft), d.buf_size/1024.0/1024.0, d.host_bytes/1024.0/1024.0, 100.0*cpu_share);
+             for (const group & g : groups) {
+@@ -850,6 +858,9 @@
+         }
+ 
+         stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
++        if (getenv("NIS_MOE_PROFILE")) {
++            fprintf(stderr, "NIS_LOOKUP %d %zu %zu %zu %zu\n", il, n_hit, fills.size(), cpu.size(), bytes);
++        }
+         st.hits   += n_hit;
+         st.misses += fills.size() + cpu.size();
+         st.cpu    += cpu.size();
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -3143,6 +3143,8 @@
+ 
+     const struct ggml_cgraph * cgraph = tp->cgraph;
+     const struct ggml_cplan  * cplan  = tp->cplan;
++    const bool profile = state->ith == 0 && getenv("NIS_MOE_PROFILE") != NULL;
++    if (profile) { fprintf(stderr, "NIS_CPU_GRAPH\n"); }
+ 
+ #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
+     ggml_backend_cpu_riscv64_spacemit_set_numa_thread_affinity(state->ith);
+@@ -3179,6 +3181,8 @@
+ 
+         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
+         // Try fused ops, fall back to normal compute
++        const bool expert = profile && node->op == GGML_OP_MUL_MAT_ID;
++        const int64_t start_us = expert ? ggml_time_us() : 0;
+         const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
+         if (n_fused > 0) {
+             node_n += n_fused;
+@@ -3194,6 +3198,9 @@
+ 
+         if (node_n + 1 < cgraph->n_nodes) {
+             ggml_barrier(state->threadpool);
++        }
++        if (expert) {
++            fprintf(stderr, "NIS_CPU_EXPERT %lld %lld\n", (long long) start_us, (long long) ggml_time_us());
+         }
+     }
+ 
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1,3 +1,6 @@
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
+ // Note: porting this file to C++ is a work in progress
+ 
+ #ifdef _WIN32
+@@ -458,6 +461,16 @@
+     return true;
+ }
+ 
++static void nis_tensor_upload(const ggml_tensor * tensor, size_t bytes) {
++    static const bool profile = getenv("NIS_MOE_PROFILE") != nullptr;
++    if (profile) {
++        auto * buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
++        if (buf && !ggml_backend_buffer_is_host(buf) && strncmp(ggml_backend_buffer_name(buf), "CUDA", 4) == 0) {
++            fprintf(stderr, "NIS_H2D %zu\n", bytes);
++        }
++    }
++}
++
+ void ggml_backend_tensor_set_async(ggml_backend_t backend, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+     GGML_ASSERT(backend);
+     GGML_ASSERT(tensor);
+@@ -468,6 +481,7 @@
+         ggml_backend_synchronize(backend);
+         ggml_backend_tensor_set(tensor, data, offset, size);
+     } else {
++        nis_tensor_upload(tensor, size);
+         backend->iface.set_tensor_async(backend, tensor, data, offset, size);
+     }
+ }
+@@ -504,6 +518,7 @@
+ 
+     GGML_ASSERT(tensor->data != NULL && "tensor not allocated");
+     GGML_ASSERT(offset + (n_copies-1)*stride_tensor + size <= ggml_nbytes(tensor) && "tensor write out of bounds");
++    nis_tensor_upload(tensor, size*n_copies);
+     backend->iface.set_tensor_2d_async(backend, tensor, data, offset, size, n_copies, stride_tensor, stride_data);
+ }
+ 
+@@ -540,6 +555,7 @@
+     GGML_ASSERT(tensor->data != NULL && "tensor not allocated");
+     GGML_ASSERT(offset + size <= ggml_nbytes(tensor) && "tensor write out of bounds");
+ 
++    nis_tensor_upload(tensor, size);
+     buf->iface.set_tensor(buf, tensor, data, offset, size);
+ }
+ 
+@@ -577,6 +593,7 @@
+     GGML_ASSERT(tensor->data != NULL && "tensor not allocated");
+     GGML_ASSERT(offset + (n_copies-1)*stride_tensor + size <= ggml_nbytes(tensor) && "tensor write out of bounds");
+ 
++    nis_tensor_upload(tensor, size*n_copies);
+     buf->iface.set_tensor_2d(buf, tensor, data, offset, size, n_copies, stride_tensor, stride_data);
+ }
+ 
+@@ -631,6 +648,7 @@
+     }
+ 
+     if (same_buft && buf->iface.set_tensor_n != NULL) {
++        for (size_t i = 0; i < n_tensors; ++i) { nis_tensor_upload(tensors[i], sizes[i]); }
+         buf->iface.set_tensor_n(buf, tensors, data_ptrs.data(), offsets, sizes, n_tensors);
+         return;
+     }
+@@ -772,7 +790,11 @@
+         return;
+     }
+ 
++    static const bool profile = getenv("NIS_MOE_PROFILE") != nullptr;
++    const bool observe = profile && strncmp(ggml_backend_name(backend), "CUDA", 4) == 0;
++    const int64_t start_us = observe ? ggml_time_us() : 0;
+     backend->iface.synchronize(backend);
++    if (observe) { fprintf(stderr, "NIS_SYNC %lld %lld\n", (long long) start_us, (long long) ggml_time_us()); }
+ }
+ 
+ ggml_backend_graph_plan_t ggml_backend_graph_plan_create(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
+@@ -1006,7 +1028,11 @@
+ 
+ ggml_backend_t ggml_backend_dev_init(ggml_backend_dev_t device, const char * params) {
+     GGML_ASSERT(device);
+-    return device->iface.init_backend(device, params);
++    auto * backend = device->iface.init_backend(device, params);
++    if (backend && getenv("NIS_MOE_PROFILE") && strncmp(ggml_backend_name(backend), "CUDA", 4) == 0) {
++        fprintf(stderr, "NIS_CUDA_PROFILE\n");
++    }
++    return backend;
+ }
+ 
+ ggml_backend_buffer_type_t ggml_backend_dev_buffer_type(ggml_backend_dev_t device) {

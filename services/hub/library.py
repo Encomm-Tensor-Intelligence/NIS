@@ -13,15 +13,19 @@ shard list is preserved in notes.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
+import re
 import time
 import uuid
 from pathlib import Path
 from typing import Any, Callable
 
 from ..control.db import DB, now_iso
-from ..models.gguf import GgufError, arch_of, architecture_summary, read_metadata
+from ..models.gguf import (GgufError, arch_of, architecture_summary, artifact_role, expert_memory_split,
+                           read_metadata, read_metadata_shards)
+from ..models.ninfer import NinferManifestError, quant_label, read_ninfer_manifest
 
 log = logging.getLogger("nis.library")
 
@@ -29,6 +33,12 @@ SUPPORTED_EXTENSIONS = (".gguf", ".ninfer")
 MAX_FILES_PER_SCAN = 5000
 MAX_DEPTH = 12
 SOFT_TIME_BUDGET_S = 180.0
+_SHARD_TOTAL = re.compile(r"-\d{5}-of-(\d{5})\.gguf$", re.I)
+
+
+def _declared_shard_count(first_shard: Path) -> int | None:
+    m = _SHARD_TOTAL.search(first_shard.name)
+    return int(m[1]) if m else None
 
 
 class ScanCanceled(Exception):
@@ -63,16 +73,27 @@ class ModelLibrary:
             f["accessible"] = Path(f["path"]).is_dir()
         return folders
 
-    def remove_folder(self, folder_id: str) -> dict[str, Any]:
+    def remove_folder(self, folder_id: str, forget: bool = False) -> dict[str, Any]:
+        """Stop looking in a folder. Files are never touched.
+
+        By default the models found there stay listed (their path is still
+        valid). ``forget=True`` also removes those *discovered* entries from the
+        library; downloaded and manually imported models are never removed here.
+        """
         rows = self.db.query("SELECT * FROM model_folders WHERE id=?", (folder_id,))
         if not rows:
             raise ValueError("unknown folder id")
-        # references (discovered artifacts) keep their records but lose the folder link;
-        # files are NEVER touched.
+        forgotten = 0
+        if forget:
+            forgotten = self.db.query("SELECT COUNT(*) AS n FROM model_artifacts WHERE folder_id=? AND source='discovered'", (folder_id,))[0]["n"]
+            self.db.exec("DELETE FROM model_artifacts WHERE folder_id=? AND source='discovered'", (folder_id,))
+        # Remaining references keep their records but lose the folder link.
         self.db.exec("UPDATE model_artifacts SET folder_id=NULL WHERE folder_id=?", (folder_id,))
         self.db.exec("DELETE FROM model_folders WHERE id=?", (folder_id,))
-        return {"removed": rows[0]["path"], "note": "folder registration removed; files untouched; "
-                                                     "discovered model entries kept"}
+        return {"removed": rows[0]["path"],
+                "note": (f"folder registration removed; {forgotten} discovered model entries removed; files untouched"
+                         if forget else "folder registration removed; files untouched; discovered model entries kept"),
+                "forgotten": forgotten}
 
     def set_folder(self, folder_id: str, enabled: bool | None = None,
                    recursive: bool | None = None) -> dict[str, Any]:
@@ -199,7 +220,6 @@ class ModelLibrary:
         canonical = str(Path(path).resolve())
         if self.db.query("SELECT id FROM model_artifacts WHERE local_path=?", (canonical,)):
             return None
-        size = path.stat().st_size
         kind = "ninfer" if path.suffix.lower() == ".ninfer" else "gguf"
         notes: dict[str, Any] = {}
         arch = quant = ctx = None
@@ -210,29 +230,55 @@ class ModelLibrary:
             canonical = str(first_shard.resolve())
             if self.db.query("SELECT id FROM model_artifacts WHERE local_path=?", (canonical,)):
                 return None
-            if shards:
+            # Report the whole artifact's size, not just the first shard's.
+            size = sum(s.stat().st_size for s in shards if s.is_file())
+            declared = _declared_shard_count(first_shard)
+            if len(shards) > 1 or (declared or 0) > 1:
                 notes["shards"] = [str(s) for s in shards]
                 notes["shard_count"] = len(shards)
+                if declared and len(shards) != declared:
+                    scan_status = "partial"
+                    notes["shards_missing"] = declared - len(shards)
             try:
-                gg = read_metadata(first_shard)  # header + KV only; CPU-bound; never weights
+                # Every shard's tensor directory, merged; headers only — never weights.
+                gg = read_metadata_shards(first_shard)
                 summary = architecture_summary(gg.kv)
+                split = expert_memory_split(gg)
                 arch = summary["arch"]
                 ctx = int(summary["context_length_train"]) if summary["context_length_train"] else None
                 is_moe = 1 if summary["expert_count"] else 0
-                notes["size_label"] = summary.get("general_size_label")
-                notes["model_name"] = summary.get("general_name")
-                notes["experts"] = summary["expert_count"]
+                quant = str(gg.kv.get("general.file_type")) if gg.kv.get("general.file_type") is not None else None
+                notes.update(size_label=summary.get("general_size_label"), model_name=summary.get("general_name"),
+                             experts=summary["expert_count"], tensor_bytes=split["total_bytes_est"])
             except GgufError as e:
                 scan_status = "metadata-error"
                 notes["metadata_error"] = str(e)[:200]
+            # A vision projector is not a model: list it as an accessory, never as runnable.
+            if artifact_role(arch, first_shard.name) == "mmproj":
+                kind = "mmproj"
+                notes["role"] = "vision projector: used beside a model for image input, not run on its own"
             path = first_shard
+        else:
+            size = path.stat().st_size
+            try:
+                manifest = read_ninfer_manifest(path)
+                arch = manifest.get("model_type")
+                quant = quant_label(manifest)
+                ctx = manifest.get("context_train")
+                is_moe = 1 if manifest.get("is_moe") else 0
+                notes.update(name=manifest.get("name"), experts=manifest.get("n_routed_experts"),
+                             components=manifest.get("components_present"),
+                             expert_bytes=manifest["bytes"]["experts"], version=manifest["version"])
+            except NinferManifestError as e:
+                scan_status = "metadata-error"
+                notes["metadata_error"] = str(e)[:200]
         aid = uuid.uuid4().hex[:12]
         self.db.exec(
             """INSERT INTO model_artifacts(id,repo_id,revision,file_name,local_path,size_bytes,sha256,source,
                artifact_kind,folder_id,availability,scan_status,added_at,notes,quant,arch,ctx_train,is_moe)
                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (aid, None, None, path.name, canonical, size, None, "discovered", kind, folder_id,
-             "available", scan_status, now_iso(), None if not notes else __import__("json").dumps(notes),
+             "available", scan_status, now_iso(), None if not notes else json.dumps(notes),
              quant, arch, ctx, is_moe))
         return {"id": aid, "path": canonical}
 

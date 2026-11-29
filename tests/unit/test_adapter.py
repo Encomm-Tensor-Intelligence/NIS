@@ -36,6 +36,11 @@ def test_argv_uses_verified_flags_only():
     assert "--cpu-moe" in argv
     assert "--moe-cache-mib" in argv and "512" in argv
     assert "--port" in argv and "1234" in argv
+    cfg.moe_cache_cpu_share = 0.0
+    explicit = a.build_launch_argv(cfg)
+    assert float(explicit[explicit.index("--moe-cache-cpu-share") + 1]) == 0
+    cfg.moe_cache_cpu_share = None
+    assert "--moe-cache-cpu-share" not in a.build_launch_argv(cfg)
     # no shell interpolation: everything is one list, no '&&' or ';'
     assert not any(c in " ".join(argv) for c in ("&&", ";", "|"))
 

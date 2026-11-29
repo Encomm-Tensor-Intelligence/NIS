@@ -49,18 +49,40 @@ def test_validate_command_uses_upstream_inspector(tmp_path):
     assert "--json" in cmd
 
 
-def test_availability_reports_python_311_gate(tmp_path):
+def test_availability_reports_python_311_gate(tmp_path, monkeypatch):
     conv = NinferConverter(DB(tmp_path / "c.sqlite3"))
     info = conv.availability("inkling2_loop")
     assert info["supported"] is True and info["recipe"] == "inkling2_gguf"
     assert info["pinned_commit"] == PINNED_COMMIT
-    # this repo runs 3.12 in dev; the gate must state the 3.11 requirement honestly
-    if sys.version_info[:2] != (3, 11):
-        assert info["python_311_available"] is False
-        assert "3.11" in info["python_note"]
+    # The gate is about an interpreter for the managed venv, not about this process:
+    # the control plane may run on 3.12 while a 3.11 exists (e.g. via uv), and must say so.
+    from services.backends.ninfer_convert import find_python_311
+    assert info["python_311_available"] is (find_python_311() is not None)
+    assert (info["python_note"] is None) is info["python_311_available"]
+    monkeypatch.setattr("services.backends.ninfer_convert.find_python_311", lambda: None)
+    missing = conv.availability("inkling2_loop")
+    assert missing["python_311_available"] is False and "3.11" in missing["python_note"]
+    # A frozen control plane must never propose itself as the base interpreter.
+    import services.backends.ninfer_convert as mod
+    monkeypatch.setattr(mod.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(mod.subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(OSError("no py")))
+    assert mod.find_python_311() is None
 
 
-def test_reuse_existing_conversion_by_sidecar(tmp_path):
+def test_conversion_cancel_stops_only_the_nis_child(tmp_path):
+    """Cancellation terminates the converter process NIS started and reports it as canceled."""
+    import services.backends.ninfer_convert as mod
+    conv = mod.NinferConverter(mod.DB(tmp_path / "x.sqlite3"))
+    script = tmp_path / "spin.py"
+    script.write_text("import time\nprint('started', flush=True)\ntime.sleep(60)\n")
+    seen = []
+    with pytest.raises(mod.ConvertCanceled):
+        conv._run_streaming([sys.executable, str(script)], cwd=tmp_path,
+                            stage=lambda s: (_ for _ in ()).throw(mod.ConvertCanceled("conversion canceled")),
+                            tail_cb=lambda e: seen.append(e), timeout_s=30)
+
+
+def test_reuse_existing_conversion_by_validated_digest(tmp_path):
     db = DB(tmp_path / "r.sqlite3")
     conv = NinferConverter(db)
     cache = tmp_path / "cache"
@@ -74,6 +96,11 @@ def test_reuse_existing_conversion_by_sidecar(tmp_path):
     artifact.write_bytes(b"X")
     (cache / "Model-IQ4_NL-ninfer-v3.ninfer.conversion.json").write_text(
         json.dumps({"sources": [{"path": "Model-IQ4_NL.gguf"}], "sha": "abc"}))
+    assert conv.find_existing_conversion("abc", gguf) is None
+    stat = artifact.stat()
+    db.set_json(f"convert_provenance:{artifact.name}", {"source_sha256": "abc", "inspect_rc": 0,
+        "pinned_commit": PINNED_COMMIT, "artifact_path": str(artifact.resolve()),
+        "artifact_stamp": [stat.st_size, stat.st_mtime_ns]})
     got = conv.find_existing_conversion("abc", gguf)
     assert got == artifact
 

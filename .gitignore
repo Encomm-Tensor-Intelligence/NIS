@@ -2,7 +2,7 @@
 node_modules/
 apps/desktop/ui/dist/
 backend_store/llama.cpp/*/bin/
-models/
+/models/
 data/
 logs/
 *.pyc
@@ -12,3 +12,14 @@ backend_store/ninfer/
 vendor/
 packaging/dist/
 packaging/build/
+
+# Phase 24 — user data and heavyweight artifacts never belong in the repo
+packs/
+reports/
+packaging/*.log
+*.exe
+*.dll
+*.gguf
+*.ninfer
+apps/desktop/src-tauri/binaries/
+backend_store/

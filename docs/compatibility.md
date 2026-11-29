@@ -90,3 +90,30 @@
 - Backend store: `backend_store/<backend>/<build>/` with SHA256SUMS; upgrades = new versioned dir + re-pin.
 - Minimum OS: Windows 10 1909+ x64; NVIDIA driver ≥ CUDA 13.5 UMD for the pinned CUDA build (621.24+);
   Vulkan/CPU builds are the fallback path for older drivers.
+
+## Addendum, 2026-11-25 (verified against the installed binaries on the real models)
+
+- **Load report verbosity.** b12631 prints its load report (layers offloaded, every buffer size,
+  cache size) only at `-lv 4`. The default is 3 (no report); 5 and above floods the log and repeats
+  the report with zero sizes for a sizing pass. NIS launches the engine with `-lv 4` unless the
+  user's own extra arguments set a verbosity. Report lines in this build use the buffer names
+  `CPU_Mapped`, `CUDA0`, `CPU`, `CUDA_Host` and the prefixes `load_tensors`, `llama_kv_cache`,
+  `sched_reserve`, `init_rotation`, `llama_memory_recurrent`.
+- **Request statistics.** Per request the engine logs `slot print_timing` lines with
+  `prompt eval time`, `eval time` and `total time`. A record is complete only once `total time`
+  has appeared; NIS reports a request only then.
+- **`--swa-full`** (use full-size SWA cache) is **off by default** in this build: windowed
+  attention layers get a window-sized cache. Inkling at 4096 context, q8_0 K/V, 14 layers on GPU:
+  two caches totalling 195.5 MiB (57.4 MiB on the card, 138.1 MiB in RAM).
+- **Thinking models.** The server accepts `chat_template_kwargs` on chat requests. With
+  `{"enable_thinking": false}` Qwen3-0.6B answers visibly ("17 + 26 = 43"); without it the same
+  question used 400 tokens of hidden reasoning without a visible answer.
+- **Experts-in-RAM mode reserves card memory.** With `--cpu-moe` and `-ngl 14`, the engine reported
+  a `CUDA0 compute buffer` of 7,607.91 MiB on the 8 GB card, both with a 508 MiB expert cache and
+  with the cache disabled. NIS shows this figure as actual working memory after a load; its own
+  estimate for this mode (420 MiB) is known to be far too low.
+- **NInfer 2026-11-22.5** ran the local Inkling IQ4_XS artifact with host experts 6144 MiB and host
+  cache 1024 MiB: weights 1.95 GiB on the card, workspace 1,338 MiB, 143.5 MiB card memory free at
+  ready, 37 tokens generated at 1.23 tok/s with the draft method active, correct answer to the check
+  question. These settings go under `extra` in `POST /api/runtime/start`
+  (`expert_host_mib`, `host_kv_mib`), not at the top level.

@@ -1,0 +1,7 @@
+/* Starting page (loading.html): matches the app's dark theme. */
+html, body { height: 100%; margin: 0; background: #0d1117; color: #e6edf3; font-family: "Segoe UI", system-ui, sans-serif; }
+.starting { max-width: 34rem; margin: 0 auto; padding: 18vh 1.5rem 0; }
+h1 { margin: 0 0 1.25rem; font-size: 1.5rem; letter-spacing: 0.2px; }
+.lead { margin: 0 0 1rem; font-size: 1.1rem; font-weight: 600; color: #58a6ff; }
+p { margin: 0 0 0.75rem; line-height: 1.5; }
+.dim { color: #8b949e; font-size: 0.9rem; }

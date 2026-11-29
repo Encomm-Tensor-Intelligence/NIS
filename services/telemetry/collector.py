@@ -14,7 +14,7 @@ from typing import Any
 
 import psutil
 
-from ..hardware.profiler import _get_nvml
+from ..hardware.profiler import _get_nvml, commit_mib
 
 log = logging.getLogger("nis.telemetry")
 
@@ -75,9 +75,10 @@ class TelemetryCollector:
             ("cpu_util", "%", "psutil"),
             ("ram_used_mib", "MiB", "psutil"),
             ("ram_available_mib", "MiB", "psutil"),
-            ("commit_used_mib", "MiB", "psutil"),
-            ("commit_total_mib", "MiB", "psutil"),
+            ("commit_used_mib", "MiB", "os"),
+            ("commit_total_mib", "MiB", "os"),
             ("backend_ram_mib", "MiB", "psutil"),
+            ("backend_commit_mib", "MiB", "psutil"),
             ("proc_ram_mib", "MiB", "psutil"),
             ("disk_read_mib_s", "MiB/s", "psutil"),
             ("disk_write_mib_s", "MiB/s", "psutil"),
@@ -86,6 +87,10 @@ class TelemetryCollector:
         self._backend_pid: int | None = None
         self._disk_base = psutil.disk_io_counters()
         self._disk_ts = time.time()
+        self.per_core_util: list[float] | None = None
+        # psutil's first cpu_percent(None) call is a baseline that would read as a fake 0%.
+        psutil.cpu_percent(interval=None)
+        psutil.cpu_percent(interval=None, percpu=True)
 
     def subscribe(self) -> asyncio.Queue:
         q: asyncio.Queue = asyncio.Queue(maxsize=64)
@@ -116,6 +121,9 @@ class TelemetryCollector:
 
     def set_backend_pid(self, pid: int | None) -> None:
         self._backend_pid = pid
+        if pid is None:
+            self.signals["backend_ram_mib"].mark_unavailable("no active backend")
+            self.signals["backend_commit_mib"].mark_unavailable("no active backend")
 
     def sample(self) -> dict[str, Any]:
         t = time.time()
@@ -130,12 +138,7 @@ class TelemetryCollector:
                 self.signals["gpu_vram_used_mib"].push(t, mem.used / 1048576)
                 self.signals["gpu_vram_free_mib"].push(t, mem.free / 1048576)
                 self.signals["gpu_vram_total_mib"].push(t, mem.total / 1048576)
-                # WDDM shared GPU memory (bar1-ish view; dedicated-only fallback reported separately)
-                try:
-                    bar1 = nvml.nvmlDeviceGetBAR1MemoryInfo(h)
-                    self.signals["gpu_shared_mem_used_mib"].push(t, bar1.bar1Used / 1048576)
-                except Exception:
-                    self.signals["gpu_shared_mem_used_mib"].mark_unavailable("BAR1 info unsupported")
+                self.signals["gpu_shared_mem_used_mib"].mark_unavailable("requires WDDM non-local segment counters")
                 try:
                     self.signals["pcie_rx_mib_s"].push(
                         t, nvml.nvmlDeviceGetPcieThroughput(h, nvml.NVML_PCIE_UTIL_RX) / 1024.0)
@@ -168,26 +171,42 @@ class TelemetryCollector:
 
         try:
             self.signals["cpu_util"].push(t, psutil.cpu_percent(interval=None))
+            self.per_core_util = psutil.cpu_percent(interval=None, percpu=True)
         except Exception:
             self.signals["cpu_util"].mark_unavailable()
+            self.per_core_util = None
         vm = psutil.virtual_memory()
-        sm = psutil.swap_memory()
+        used, limit = commit_mib()
         self.signals["ram_used_mib"].push(t, (vm.total - vm.available) / 1048576)
         self.signals["ram_available_mib"].push(t, vm.available / 1048576)
-        self.signals["commit_used_mib"].push(t, sm.used / 1048576)
-        self.signals["commit_total_mib"].push(t, sm.total / 1048576)
+        for key, value in (("commit_used_mib", used), ("commit_total_mib", limit)):
+            if value is None:
+                self.signals[key].mark_unavailable("no OS commit counter")
+            else:
+                self.signals[key].push(t, value)
         try:
             rss = self._proc.memory_info().rss
             self.signals["proc_ram_mib"].push(t, rss / 1048576)
         except Exception:
             pass
-        # supervised backend process RSS (llama-server / ninfer-serve)
+        # supervised backend process: resident set and private commit (pinned/mlocked host
+        # experts and expert caches show up in commit even before pages are resident)
         if self._backend_pid:
             try:
                 bp = psutil.Process(self._backend_pid)
-                self.signals["backend_ram_mib"].push(t, bp.memory_info().rss / 1048576)
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                self.signals["backend_ram_mib"].mark_unavailable("backend process exited")
+                info = bp.memory_info()
+                self.signals["backend_ram_mib"].push(t, info.rss / 1048576)
+                private = getattr(info, "private", None)
+                if private is not None:
+                    self.signals["backend_commit_mib"].push(t, private / 1048576)
+            except psutil.NoSuchProcess:
+                for name in ("backend_ram_mib", "backend_commit_mib"):
+                    self.signals[name].mark_unavailable("backend process exited")
+            except psutil.AccessDenied:
+                for name in ("backend_ram_mib", "backend_commit_mib"):
+                    self.signals[name].mark_unavailable("access denied")
+        else:
+            self.signals["backend_commit_mib"].mark_unavailable("no active backend")
         try:
             d = psutil.disk_io_counters()
             if d and self._disk_base:
@@ -208,7 +227,23 @@ class TelemetryCollector:
             "timestamp": time.time(),
             "uptime_s": time.time() - self._run_start,
             "signals": {name: s.snapshot() for name, s in self.signals.items()},
+            # per-core utilization has no single scalar series; null when the OS cannot report it
+            "cpu_per_core_util": {"unit": "%", "source": "psutil", "value": self.per_core_util,
+                                  "provenance": "MEASURED" if self.per_core_util else "UNAVAILABLE"},
         }
+
+    def window(self, start: float, end: float, names: list[str] | None = None) -> dict[str, dict[str, float]]:
+        """Peak / mean / minimum per signal inside [start, end]. Empty when nothing was sampled."""
+        summary = {}
+        for name, signal in self.signals.items():
+            if names is not None and name not in names:
+                continue
+            values = [v for ts, v in signal.buf if start <= ts <= end]
+            if values:
+                summary[name] = {"samples": len(values), "peak": max(values), "min": min(values),
+                                 "mean": sum(values) / len(values),
+                                 "provenance": "MEASURED(sampled; brief spikes between samples can be missed)"}
+        return summary
 
     def history(self, name: str, points: int = 600) -> dict[str, Any] | None:
         s = self.signals.get(name)

@@ -1,0 +1,26 @@
+{
+  "artifact": "Inkling-2-Mini-IQ4_NL.gguf",
+  "reader": "gguf-py 0.19.0",
+  "architecture": "inkling2_loop",
+  "experts": 128,
+  "used": 8,
+  "tensors": 704,
+  "by_type": {
+    "Q8_0": 186,
+    "F32": 478,
+    "IQ4_NL": 40
+  },
+  "routed_families": {
+    "ffn_down_exps": 24,
+    "ffn_gate_up_exps": 24
+  },
+  "payload_bytes": {
+    "other": 1818117120,
+    "routed": 15797846016
+  },
+  "file_bytes": 17627940768,
+  "aligned_header_bytes": 11977632,
+  "alignment": 32,
+  "aligned_header_sha256": "c30b53714f9b6313b1da003c8fdfd8a2d4a8cd3b352f77b0bd8354ea1860d665",
+  "intertensor_and_tail_padding_bytes": 0
+}

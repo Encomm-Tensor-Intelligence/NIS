@@ -1,0 +1,73 @@
+{
+  "upstream_commit": "e300919cc704ddde3a8a8346a8714f57eeeee71b",
+  "source_zip_sha256": "e82457cb6d379ccbe42017577a66f12e3f1f46f092e458024601d5283f92caca",
+  "observer_patch_sha256": "91bffd460eee03d6b54eb84b66d19e6f451280f0d660fac2241daa5488706d28",
+  "directory": "data/research/inkling-observer-e300919cc",
+  "cmake_generator": "Visual Studio 16 2019",
+  "arch": "x64",
+  "config": "Release",
+  "options": {
+    "GGML_BACKEND_DL": "ON",
+    "BUILD_SHARED_LIBS": "ON",
+    "GGML_NATIVE": "OFF",
+    "GGML_AVX2": "ON",
+    "GGML_AVX": "ON",
+    "GGML_FMA": "ON",
+    "GGML_F16C": "ON",
+    "GGML_CUDA": "OFF",
+    "LLAMA_BUILD_TESTS": "OFF",
+    "LLAMA_BUILD_EXAMPLES": "OFF",
+    "LLAMA_BUILD_UI": "OFF",
+    "LLAMA_OPENSSL": "OFF"
+  },
+  "rebuilt_target": "llama-server",
+  "release_libraries_reused": [
+    "ggml-cuda.dll",
+    "cublas64_13.dll",
+    "cublasLt64_13.dll",
+    "cudart64_13.dll"
+  ],
+  "files_sha256": {
+    "cublas64_13.dll": "db5a1d5a0ed0ef126e005fc7449d3584353aaeb8739a18d716fe74be1254a3da",
+    "cublasLt64_13.dll": "ca478e1ea932f883ef4fc284f8f33d910079df4e77f9a2ec38d9b4387795f96f",
+    "cudart64_13.dll": "16ab35d8150b6105b7e49da264d360db4ece090157ad48d226c1dc7254136008",
+    "ggml-base.dll": "e193227620a54af7f81916b010fea6015e6a2254757978ae177ed86ffe791698",
+    "ggml-cpu.dll": "d37e8fbfe53c47c7bc98f878353649a09ffca118b69d14d084abe69cb77f7802",
+    "ggml-cuda.dll": "88814bbbf67352d7d39e6d3eda52537e1d3fd7eda2327e3c09d85c77be67154b",
+    "ggml.dll": "4f6af5a6b498b1019d3da7b4696fa3ec78615a3fdf64ab49d043f039afbfb22b",
+    "llama-common.dll": "4063eab95eefb80a0598782707e5118e59a6d364c82b732cefb29c651d7066ec",
+    "llama-server-impl.dll": "41a3564000e47e15239946d96a2a33c3000e61d66323247489664ea14dd18cb2",
+    "llama-server.exe": "c9f604e848157fa4e4ee19fd3c4e8e9fa65f1c80cb887f9ce71ce07a824c6954",
+    "llama.dll": "69354b1a40a03d54641ff4cf8eb489d2e67c28099dcaa2f436e8e71bdde060a3",
+    "mtmd.dll": "cace34674f754cd0bdce8438953b317edeee043707e8a9ebe2f08b0ec57f095c"
+  },
+  "binary_markers_verified": {
+    "llama.dll": [
+      "NIS_CONTEXT",
+      "NIS_WEIGHT",
+      "NIS_CACHE_GROUP",
+      "NIS_KV",
+      "NIS_GRAPH"
+    ],
+    "ggml-base.dll": [
+      "NIS_SYNC",
+      "NIS_H2D",
+      "NIS_CUDA_PROFILE"
+    ],
+    "ggml-cpu.dll": [
+      "NIS_CPU_EXPERT",
+      "NIS_CPU_GRAPH"
+    ],
+    "llama-common.dll": [
+      "NIS_FIT"
+    ]
+  },
+  "version_output": "version: 1.0.0-dev (build 0, commit unknown)\r\nbuilt with MSVC 19.29.30154.0 for x64",
+  "devices_output": "Available devices:\r\n  CUDA0: NVIDIA GeForce RTX 3070 (8191 MiB, 7114 MiB free)",
+  "validation": "compiled and enumerated devices without a model",
+  "offline_argv_checks": {
+    "cases": 28,
+    "source": "rebuilt llama-server and installed ninfer-serve --help/--version; adapter validation and generated argv only",
+    "native_version": "2026-11-22.5"
+  }
+}
