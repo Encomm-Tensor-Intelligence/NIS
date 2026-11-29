@@ -99,3 +99,8 @@ was measured on this machine, so none is claimed).
 - Installer rebuilt after these changes: **2026-11-29 15:55:04 +0200**, 22,951,228
   bytes, SHA-256 `9d4ba9844caf5c46607b282efdc5856f2388dd1d5435aae61db43f631cfff484`,
   packaged boot test 14/14 (log `packaging/build-phase24.log`).
+- Published: this state is committed and pushed to
+  <https://github.com/Blacknoir/NIS.git> (`main`) at the owner's request — source and
+  docs only; models, engines, user data and reports are gitignored. The repo history
+  was also cleaned of two >100 MB engine archives so it satisfies GitHub's limits
+  (local .git shrank 3.1 GB → 13 MB; the working files were untouched).
