@@ -146,6 +146,15 @@ Every release claim in `docs/` links to evidence files under `reports/` or
 [`docs/audits/`](docs/audits). See [`IMPLEMENTATION_STATUS.md`](IMPLEMENTATION_STATUS.md)
 for the phase-by-phase, evidence-linked changelog — including what is **not** verified.
 
+## License
+
+NIS is released under the **[NIS Community License](LICENSE)** — in one sentence:
+**use it, learn from it, build on it, share it — but keep the credit, and don't tell
+people you wrote it.** Free for personal, educational and commercial use with visible
+attribution; rebranding or passing the project off as your own is not permitted.
+Third-party engines and libraries (llama.cpp, Strata, NInfer, Tauri, FastAPI, React…)
+keep their own licenses.
+
 ## Compatibility
 
 Windows 10/11 x64 · NVIDIA CUDA GPUs (13.5 or 12.4 runtimes for the pinned llama.cpp

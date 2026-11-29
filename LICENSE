@@ -1,0 +1,59 @@
+NIS COMMUNITY LICENSE — "Give credit, keep it open"
+NEXUS Inference Studio
+Copyright (c) 2026 the NIS authors and contributors
+
+1. WHAT YOU MAY DO — free of charge
+
+   You may use, run, study, copy, modify, merge and distribute this software and its
+   source code, for personal, educational or commercial purposes, including inside
+   products and services you build — as long as you follow section 2.
+
+2. THE ONE CONDITION — KEEP THE CREDIT
+
+   You MUST keep and pass along the attribution that already belongs to this project:
+
+   a. Keep the original copyright notice, this license text, and a visible credit
+      ("based on NEXUS Inference Studio (NIS)" with a link to
+      https://github.com/Blacknoir/NIS) in:
+      - the source files you redistribute,
+      - your project's README, "About" screen, documentation or website,
+      - any binary or installer you distribute.
+   b. You may NOT remove, hide, replace or de-face that credit.
+   c. You may NOT publish, present, sell or re-brand this software — or a substantial
+      part of it — as your own original work, as if you or your organization wrote it.
+      Building ON NIS is welcome; pretending NIS is yours is not.
+
+3. WHAT YOU CONTRIBUTE IS YOURS
+
+   Your own additions, changes and modules remain yours. You are not required to
+   release them — but if you do, they must carry the same credit and license terms
+   (this license, kept intact). You may NOT license the project's existing code under
+   different terms.
+
+4. NO WARRANTY — USE AT YOUR OWN RISK
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+   INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+   PARTICULAR PURPOSE AND NONINFRINGEMENT.
+
+   IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES
+   OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+   FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OF OTHER DEALINGS IN THE
+   SOFTWARE.
+
+5. THIRD-PARTY COMPONENTS KEEP THEIR OWN LICENSES
+
+   NIS builds on wonderful open-source projects — llama.cpp, Strata, NInfer, Tauri,
+   FastAPI, React and others. Each keeps its own license and copyright; this license
+   covers only NIS's own code, scripts, documentation and design.
+
+6. DONATIONS
+
+   Donations are voluntary and never required to use, modify or redistribute NIS
+   under this license. They simply fund development:
+   Solana  G4rXdNKpPMuL2J7crxGS8ArPHynyfW4NSrPrcyK2ES8R
+   Litecoin ltc1q0tdpadsaneuspuyk79txmct30utw6nar3w3fyt
+   XRP     rfP3BBYHBrmTGgrHskcbZ5oqkAVdwFo4jb
+
+In one sentence: use it, learn from it, build on it, share it — but keep the credit,
+and don't tell people you wrote it.
