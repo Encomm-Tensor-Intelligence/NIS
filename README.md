@@ -15,7 +15,7 @@
 
 ## Why NIS exists
 
-Most launchers guess. NIS **measures**. When you press **Auto Optimize**, NIS loads the
+Most launchers guess. NIS **measures**. When you press **Run benchmark** in Auto Optimize, NIS loads the
 model on every compatible engine installed on your machine, runs real workloads with
 correctness gates, and saves the verified winner — engine, configuration, and the numbers
 that justify it. Every number in the UI is labeled **MEASURED**, **CALCULATED**,
@@ -46,28 +46,47 @@ that justify it. Every number in the UI is labeled **MEASURED**, **CALCULATED**,
 
 ## The workflow
 
-```
-Find Models ──▶ My Models ──▶ Auto Optimize ──▶ Run / Chat ──▶ Dashboard
-   (search /      (library,       (measured         (streaming     (live telemetry,
-    download)      folders)        competition)       chat)          honest labels)
-```
+1. **Auto Optimize** opens on launch. Select a local model. To register a folder,
+   open **My Models**. To download a model, open **Find Models**.
+2. Choose **Decode** for output tokens per second, **Prefill** for uncached
+   prompt processing, or **Balanced** for the shortest total reply time.
+   Set the context size and choose your workload under **Advanced options**.
+3. Leave the engine on **Auto** and click **Run benchmark**. A multi-engine run
+   tests a focused set of configurations per engine. **Deep search** expands this
+   to each engine's full tuning plan. Single-engine runs already use the full plan.
+   The planner can skip configurations that exceed memory estimates.
+4. **History** shows past measurements that may differ in workload or engine build.
+   **Live trials** shows provisional rates while testing. **Results** identifies the
+   verified winner. Each metric has its own bar scale across engines.
+5. Choose **Run model** to launch the saved profile or **Open verified settings**
+   to inspect it. **Dashboard** and **Live Telemetry** show hardware usage.
 
-1. **Find Models** — search Hugging Face, get hardware-aware verdicts *before*
-   downloading, or just register a folder of models you already have.
-2. **My Models** — your library with verified-performance cards and **Restore Best**.
-3. **Auto Optimize** — NIS benchmarks every compatible engine, verifies correctness,
-   and saves the winner. You watch which engine is being measured and why each candidate
-   was skipped.
-4. **Run / Chat** — one click starts the winning configuration; streaming chat with
-   measured first-token and tok/s counters; clean unload frees your GPU.
-5. **Dashboard** — live GPU/CPU/RAM telemetry with provenance labels.
+The default engine ranking uses the selected goal. Optional rankings compare
+load time plus first-token latency or peak VRAM. If a finalist lacks that data,
+the comparison falls back to the selected goal for every engine.
+
+## Engine updates and compatibility
+
+**Engines & Diagnostics** controls the default update policy and overrides per
+engine. Manual runs on demand. Notify and Automatic check after startup and every
+30 minutes while NIS is open. Checks defer when a model or benchmark is active.
+Automatic uses Strata's signed component updater. For llama.cpp it follows
+numbered Windows builds (including releases marked prerelease). NInfer keeps the
+installed CUDA package family. Both install alongside prior builds after SHA-256
+verification and a startup probe. Restart NIS to use the new binaries.
+
+Filter **My Models** by engine. Auto Optimize lists exclusions with reasons.
+A prepared Qwen4 trunk is selectable in Strata with the matching local run
+config, pack, tokenizer and PLE file. An ordinary GGUF with the same architecture
+does not qualify for that launch path. Personal reference speeds are displayed
+separately and have no influence on verification or ranking.
 
 ## Engines
 
 | Engine | What it's for | Status in NIS |
 |---|---|---|
 | **llama.cpp** (pinned b12631, candidates like b12833) | GGUF models, dense + MoE | fully managed, verified |
-| **Strata** (strata-inkling, per-architecture components) | Inkling-2-Mini and other hybrid MoE | fully managed; native idle-unload coordinated |
+| **Strata** (dedicated components) | Inkling-2-Mini and prepared Qwen4-35B-A3B builds | Local component and model checks, MTP on/off for Qwen4 |
 | **NInfer** | `.ninfer` artifacts (converted MoE) | managed install + conversion recipes |
 | Maya | attach-only (no installable release) | attach and measure, never launched |
 

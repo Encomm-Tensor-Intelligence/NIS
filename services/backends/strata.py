@@ -59,6 +59,7 @@ STRATA_VERIFIED_FLAGS = ("--draft", "--drafting", "--draft-vocab", "--mtp", "--t
 
 # Architectures with dedicated Strata engine components (from Strata's own catalog).
 STRATA_ARCH_ENGINES = {
+    "qwen4exp": "strata-q4-lite",
     "inkling2_loop": "strata-inkling",
     "inkling2": "strata-inkling",
     "qwen35moe": "strata-qwen35moe",
@@ -238,12 +239,57 @@ def component_for_arch(arch: str | None) -> dict[str, Any] | None:
     """The installed engine component for a model architecture, newest version first."""
     if not arch:
         return None
-    engine = STRATA_ARCH_ENGINES.get(arch) or (
-        next((e for a, e in STRATA_ARCH_ENGINES.items() if arch.startswith(a)), None))
-    if engine is None:
+    shape = {"inkling2_loop": "inkling2", "qwen4exp": "q4_lite"}.get(arch, arch)
+    rows = [c for c in find_engine_components() if c["arch"] == shape]
+    return max(rows, key=lambda c: tuple(int(n) for n in re.findall(r"\d+", c["version"])), default=None)
+
+
+def prepared_qwen(path: str | Path) -> bool:
+    return Path(path).name.lower().startswith("trunk40-") and Path(path).suffix.lower() == ".gguf"
+
+
+def qwen_profile(path: str | Path) -> dict | None:
+    """Only use a local Qwen build if Strata's run config names this exact trunk."""
+    home = strata_home()
+    if not home or not prepared_qwen(path):
         return None
-    rows = [c for c in find_engine_components() if c["arch"] == arch or c["arch"] in arch]
-    return rows[-1] if rows else None
+    model = Path(path).resolve()
+    for file in (home / "install").glob("strata-qwen4-35b-a3b-*.json"):
+        try:
+            cfg = json.loads(file.read_text(encoding="utf-8-sig"))
+            if cfg["arch"] != "qwen4exp_q4_lite" or cfg["exe"] != "component:strata-q4-lite":
+                continue
+            args = cfg["args"]
+            if Path(args[args.index("--native")+1]).resolve() != model:
+                continue
+            variant = cfg["model_name"].removeprefix("qwen4-35b-a3b-")
+            if not re.fullmatch(r"[a-z0-9_-]+", variant) or file.stem != "strata-qwen4-35b-a3b-" + variant:
+                continue
+            pack = Path(args[args.index("--pack")+1])
+            tokenizer = Path(cfg["tokenizer"])
+            required = [model, Path(args[args.index("--ple-gguf")+1]), pack / "dense.bin", pack / "index.txt",
+                        *(tokenizer / name for name in ("vocab.json","merges.txt","token_type.json"))]
+            if all(p.is_file() for p in required):
+                return {"variant":variant, "files":required, "family":"qwen4-35b-a3b"}
+        except (KeyError, ValueError, IndexError, TypeError, OSError, AttributeError):
+            continue
+    return None
+
+
+def model_support(path: str, arch: str | None) -> InspectResult:
+    engine = STRATA_ARCH_ENGINES.get(arch)
+    if not engine:
+        return InspectResult(False, CompatStatus.UNKNOWN, f"no dedicated Strata engine for architecture '{arch}'", arch=arch)
+    comp = component_for_arch(arch)
+    if not comp:
+        return InspectResult(False, CompatStatus.UNKNOWN, f"Missing Strata component · {engine}", arch=arch)
+    if arch == "qwen4exp" and not qwen_profile(path):
+        return InspectResult(False, CompatStatus.INCOMPATIBLE,
+                             "Qwen4 needs a matching prepared Strata build, tokenizer and PLE file. Select its trunk40 GGUF.", arch=arch)
+    return InspectResult(True, CompatStatus.SUPPORTED_UNTESTED,
+                         f"{engine} · {comp['version']} · {arch}", arch=arch,
+                         extra={"strata_engine":engine, "component":comp["dir"], "component_version":comp["version"],
+                                "artifact_role":"gguf-import"})
 
 
 def _cli_argv(cli: str, args: list[str]) -> list[str]:
@@ -429,23 +475,7 @@ class StrataAdapter(BackendAdapter):
                 arch = arch_of(gg.kv)
             except Exception as e:
                 return InspectResult(False, CompatStatus.UNKNOWN, f"GGUF parse failed: {e}")
-            engine = STRATA_ARCH_ENGINES.get(arch)
-            if engine is None:
-                return InspectResult(False, CompatStatus.UNKNOWN,
-                                     f"no dedicated Strata engine for architecture '{arch}'",
-                                     arch=arch)
-            comp = component_for_arch(arch)
-            if comp is None:
-                return InspectResult(False, CompatStatus.UNKNOWN,
-                                     f"architecture '{arch}' needs the '{engine}' engine component, "
-                                     "which is not installed", arch=arch)
-            return InspectResult(
-                True, CompatStatus.SUPPORTED_UNTESTED,
-                f"dedicated Strata engine '{engine}' {comp['version']} is installed "
-                "(verified on this machine for Inkling UD-IQ4_XS in the Phase 19/20 runs)",
-                arch=arch,
-                extra={"strata_engine": engine, "component": comp["dir"],
-                       "component_version": comp["version"], "artifact_role": "gguf-import"})
+            return model_support(path, arch)
         return InspectResult(False, CompatStatus.INCOMPATIBLE,
                              f"unsupported format: {p.suffix}")
 
@@ -487,10 +517,13 @@ class StrataAdapter(BackendAdapter):
         if not cli:
             raise RuntimeError("no Strata CLI found (install the Strata Terminal first)")
         term = find_strata_terminal()
-        args = ["launch",
-                "--model-path", str(config.model_path),
-                "--port", str(self._port or self.port),
-                "--no-tui", "--yes"]
+        selection = ["--model-path", str(config.model_path)]
+        if prepared_qwen(config.model_path):
+            profile = qwen_profile(config.model_path)
+            if not profile:
+                raise ValueError("Selected Qwen4 build is incomplete")
+            selection = ["--family", profile["family"], "--model", profile["variant"]]
+        args = ["launch", *selection, "--port", str(self._port or self.port), "--no-tui", "--yes"]
         if config.context_tokens:
             args += ["--context", str(int(config.context_tokens))]
         if config.parallel_slots and config.parallel_slots > 1:

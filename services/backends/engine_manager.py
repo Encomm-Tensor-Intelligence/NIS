@@ -76,8 +76,8 @@ def discover_engines(db: Any, root: Path) -> list[dict[str, Any]]:
                     "profiles_count": _profile_count(db, "strata"),
                     "update_policy": _policy_for(db, "strata"),
                     "architectures": sorted({c.get("arch", "?") for c in components}),
-                    "notes": ["EXPERIMENTAL adapter; dedicated strata-inkling engine for Inkling-2-Mini",
-                              "MIT license; OpenAI-compatible API; GGUF import supported"]})
+                    "notes": ["Dedicated engines only · compatibility depends on the exact model and build",
+                              "Updates use the signed Strata component feed"]})
     return engines
 
 
@@ -124,7 +124,12 @@ def _is_active(db: Any, path: str) -> bool:
 
 
 def _find_ninfer(root: Path) -> str | None:
-        return None  # ninfer discovery is in the control plane (find_ninfer_exe), not the registry
+    from ..paths import backend_store_dirs
+    for store in [root / "backend_store", *backend_store_dirs()]:
+        found = sorted((store / "ninfer").glob("*/pkg/*/ninfer-serve.exe"))
+        if found:
+            return str(found[-1])
+    return None
 
 
 def _profile_count(db: Any, backend_id: str) -> int:
@@ -181,6 +186,11 @@ def _quick_sha(path: Path) -> str:
 
 def set_update_policy(db: Any, engine_id: str | None, policy: str) -> dict[str, Any]:
     """Set the update policy: global (engine_id=None) or per-engine."""
+    if engine_id and policy == "inherit":
+        policies = db.get_json("engine_update_policies") or {}
+        policies.pop(engine_id, None)
+        db.set_json("engine_update_policies", policies)
+        return {"engine_id":engine_id, "policy":policy}
     if policy not in ("manual", "notify", "automatic"):
         raise ValueError(f"invalid update policy: {policy}")
     if engine_id is None:
@@ -217,23 +227,8 @@ def check_and_enforce_updates(db: Any, engine_id: str, *,
         return {"engine_id": engine_id, "policy": policy, "action": "none",
                 "reason": f"invalid policy '{policy}'"}
     if update_fn is None:
-        from .strata_installer import check_updates as default_check
-
-        def update_fn(iv, busy, stage=False):   # noqa: E306
-            info = default_check(iv)
-            if stage and info.get("available") and not busy:
-                # Automatic policy: download and stage now; install happens at a safe
-                # restart. Strata's own updater keeps the previous engine on failure.
-                from pathlib import Path
-                from .strata_installer import download_release_assets
-                dest = Path(os.environ.get("LOCALAPPDATA", "")) / "Strata" / "updates"
-                try:
-                    dl = download_release_assets(dest, tag=info.get("latest_tag"))
-                    info = {**info, "staged": bool(dl.get("ok")),
-                            "staged_files": [f["name"] for f in (dl.get("downloaded") or [])]}
-                except Exception as e:  # noqa: BLE001
-                    info = {**info, "staged": False, "error": str(e)[:200]}
-            return info
+        from .updates import provider
+        update_fn = provider(db, engine_id)
 
     base = {"engine_id": engine_id, "policy": policy,
             "engine_busy": engine_busy, "installed_version": installed_version}
@@ -250,7 +245,7 @@ def check_and_enforce_updates(db: Any, engine_id: str, *,
 
     if not available:
         return {**base, "action": "none", "reason": "already up to date"}
-    if engine_busy:
+    if engine_busy or info.get("busy"):
         return {**base, "action": "deferred",
                 "reason": "engine is busy (model loaded or benchmark running); update deferred"}
 
@@ -269,6 +264,9 @@ def check_and_enforce_updates(db: Any, engine_id: str, *,
     except Exception as e:  # noqa: BLE001
         return {**base, "action": "failed", "reason": f"staging failed: {type(e).__name__}: {str(e)[:160]}",
                 "update_available": True, "previous_engine_preserved": True}
+    if result.get("installed"):
+        return {**base, "action": "installed", "latest_tag": info.get("latest_tag"),
+                "restart": bool(result.get("restart")), "reason": "Verified update installed"}
     if result.get("staged"):
         return {**base, "action": "staged", "reason": "update downloaded and staged; "
                 "will be installed at the next safe restart"}
@@ -276,12 +274,12 @@ def check_and_enforce_updates(db: Any, engine_id: str, *,
             "previous_engine_preserved": True}
 
 
-def is_engine_busy(db: Any, runtime_state: str | None = None,
+def is_engine_busy(runtime_state: str | None = None,
                    active_benchmark: bool = False) -> bool:
     """Whether an engine is currently busy (model loaded or benchmark running)."""
     if active_benchmark:
         return True
-    return runtime_state in ("loading", "ready", "starting")
+    return runtime_state in ("loading", "ready", "starting", "stopping")
 
 
 def rollback_engine(db: Any, engine_id: str, rollback_fn: Any = None) -> dict[str, Any]:

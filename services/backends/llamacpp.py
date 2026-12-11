@@ -252,6 +252,9 @@ class LlamaCppAdapter(BackendAdapter):
         return self.arch_support(arch)["level"] in ("builtin", "embedded", "verified")
 
     async def inspect_model(self, path: str) -> InspectResult:
+        from .strata import prepared_qwen
+        if prepared_qwen(path):
+            return InspectResult(False, CompatStatus.INCOMPATIBLE, "Strata prepared trunk · requires its companion pack and PLE")
         try:
             gg = await asyncio.to_thread(read_metadata, path)
         except GgufError as e:
@@ -299,6 +302,9 @@ class LlamaCppAdapter(BackendAdapter):
     # --------------------------------------------------------------- config
     async def validate_config(self, config: RuntimeConfig) -> tuple[bool, list[str]]:
         problems: list[str] = validate_common(config)
+        from .strata import prepared_qwen
+        if prepared_qwen(config.model_path):
+            problems.append("Prepared Qwen4 trunks require Strata")
         if not Path(config.model_path).is_file():
             problems.append(f"model file missing: {config.model_path}")
             return (False, problems)

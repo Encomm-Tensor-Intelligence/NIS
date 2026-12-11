@@ -36,6 +36,16 @@ def evidence_identity(artifact, adapter):
     weights = sorted(model.parent.glob(f"{shard[1]}-?????-of-{shard[2]}.gguf")) if shard else [model]
     if shard and len(weights) != int(shard[2]):
         return None
+    if adapter.backend_id == "strata":
+        from ..backends.strata import prepared_qwen, qwen_profile, component_for_arch
+        if prepared_qwen(model):
+            profile = qwen_profile(model)
+            if not profile:
+                return None
+            weights = profile["files"]
+        component = component_for_arch(artifact.get("arch"))
+        if component:
+            exe = Path(component["exe"])
     libs = sorted(p for p in exe.parent.iterdir() if p.suffix.lower() in (".dll", ".so", ".dylib"))
     def stamp(path):
         stat = path.stat()

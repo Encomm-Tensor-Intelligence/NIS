@@ -216,6 +216,30 @@ def test_cross_engine_auto_optimize_measures_both_and_saves_the_winner(dual_cont
     assert llama_trials
 
 
+def test_deep_search_uses_full_plans_and_reports_both_rates(dual_control, monkeypatch):
+    control, c = dual_control.control, dual_control.mod
+    calls = {}
+    original = c.AutoTuner.run
+
+    async def record_plan(self, *args, **kwargs):
+        calls[self.engine_tag] = kwargs["focused"]
+        return await original(self, *args, **kwargs)
+
+    monkeypatch.setattr(c.AutoTuner, "run", record_plan)
+    response = control.client.post("/api/optimize", json={
+        "artifact_id": control.art_id, "objective": "speed", "deep_search": True,
+        "context_tokens": 2048,
+    })
+    assert response.status_code == 200
+    job_id = response.json()["job_id"]
+    result = _await_job(c, "optimizer", job_id, timeout=90)
+    assert result["ok"], result
+    assert calls == {"llama.cpp": False, "strata": False}
+    events = control.client.get(f"/api/optimize/{job_id}").json()["events"]
+    measured = [e for e in events if e["stage"] == "trial_done" and e.get("score")]
+    assert measured and all(e["decode_tps"] > 0 and e["prefill_tps"] > 0 for e in measured)
+
+
 def test_cross_engine_winning_profile_applies_after_a_restart(dual_control):
     """The saved winner must re-start through its own engine after the process 'restarted'."""
     control, c, strata = dual_control.control, dual_control.mod, dual_control.strata

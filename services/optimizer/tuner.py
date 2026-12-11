@@ -447,6 +447,10 @@ def build_plan(backend_id: str, is_moe: bool, dims: set[str], gg: Any = None,
                 groups.insert(position, {"name": "planner placement", "stage": "placement", "configs": [candidate]})
         except (AttributeError, KeyError, ValueError, TypeError, OSError):
             log.debug("Placement recommendation unavailable", exc_info=True)
+    if backend_id == "strata" and gg and gg.kv.get("general.architecture") == "qwen4exp":
+        for group in groups:
+            group["name"] = "Qwen4 multi-token prediction"
+            group["configs"] = [{"gpu_layers": None, "extra_args": ["--mtp", mode]} for mode in ("on", "off")]
     if objective == "server":
         for group in groups:
             group["configs"] = [{**c, "parallel_slots": concurrency} for c in group["configs"]]
@@ -601,6 +605,12 @@ class AutoTuner:
         pid, argv = self.adapter.running_command()
         if self.adapter.backend_id == "llama.cpp" and "-m" in argv:
             model = argv[argv.index("-m") + 1]
+        elif self.adapter.backend_id == "strata" and "--family" in argv and "--model" in argv:
+            from ..backends.strata import qwen_profile
+            profile = qwen_profile(self.artifact_path)
+            if not profile or profile["family"] != argv[argv.index("--family")+1] or profile["variant"] != argv[argv.index("--model")+1]:
+                raise ValueError("running Strata build differs from selected artifact")
+            model = self.artifact_path
         elif "--model-path" in argv:
             # e.g. Strata: the launcher argv records the model it was given.
             model = argv[argv.index("--model-path") + 1]
@@ -1081,7 +1091,9 @@ class AutoTuner:
             row["trial_scores"] = scores
             self._persist_trial(row, stage, objective, ctx, work)
             self._emit({"stage": stage + "_done", "config": config, "score": row["score"],
-                        "decode_tps": row.get("decode_tps"), "error": row.get("error"), "elapsed_s": round(time.time() - t0, 1)})
+                        "decode_tps": row.get("decode_tps"), "prefill_tps": row.get("prefill_tps"),
+                        "ttft_ms": row.get("ttft_ms"), "context_tokens": ctx,
+                        "error": row.get("error"), "elapsed_s": round(time.time() - t0, 1)})
             if progress_cb:
                 await progress_cb(self.events[-1])
             return row

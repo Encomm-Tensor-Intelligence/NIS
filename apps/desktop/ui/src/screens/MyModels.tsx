@@ -12,9 +12,17 @@ type Note = { kind: "info" | "warn" | "error"; text: string };
 // before the model was downloaded (an estimate); BEST VERIFIED is what Auto Optimize
 // measured here. They never share a label, and the measured one always wins.
 export function MyModels({ onNavigate, onRestoreBest, runtime }: any) {
-  const allModels = usePoll<any[]>(() => api.localModels(), 8000) || [];
+  const [provider, setProvider] = useState("");
+  const [query, setQuery] = useState("");
+  const [includeMissing, setIncludeMissing] = useState(false);
+  const [revision, refresh] = useState(0);
+  const allModels = usePoll<any[]>(() => api.localModels(), 8000, true, revision) || [];
   const models = runnable(allModels);
-  const foundAccessories = accessories(allModels);
+  const foundAccessories = accessories(allModels).filter(m => includeMissing || m.present);
+  const visible = models.filter(m => (includeMissing || m.present) &&
+    (!provider || ["SUPPORTED_UNTESTED","VERIFIED_LOCALLY"].includes(m.compat?.[provider]?.status)) &&
+    [m.file_name, m.inspection?.model_name, m.inspection?.arch].join(" ").toLowerCase().includes(query.trim().toLowerCase()));
+  const count = models.filter(m => m.present).length;
   const [busy, setBusy] = useState<string | null>(null);
   const [msg, setMsg] = useState<Note | null>(null);
   const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
@@ -28,7 +36,7 @@ export function MyModels({ onNavigate, onRestoreBest, runtime }: any) {
         setMsg({ kind: "info", text: `${m.file_name} is running with its saved best settings — open Run / Chat to use it.` });
       } else {
         await api.runtimeStart({
-          artifact_id: m.id, backend_id: m.artifact_kind === "ninfer" ? "ninfer" : "llama.cpp",
+          artifact_id: m.id, backend_id: m.artifact_kind === "ninfer" ? "ninfer" : m.compat?.strata?.status==="SUPPORTED_UNTESTED" && m.compat?.["llama.cpp"]?.status==="INCOMPATIBLE" ? "strata" : "llama.cpp",
           context_tokens: 4096, gpu_layers: null,
         });
         setMsg({ kind: "info", text: `${m.file_name} is running with the engine's automatic placement. Auto Optimize can usually find faster settings.` });
@@ -43,7 +51,7 @@ export function MyModels({ onNavigate, onRestoreBest, runtime }: any) {
   const remove = async (m: any) => {
     setBusy(m.id);
     try {
-      await api.removeModel(m.id);
+      await api.removeModel(m.id); refresh(v => v + 1);
       setMsg({ kind: "info", text: `${m.file_name} was removed from the library. The file itself was not deleted.` });
     } catch (e) { setMsg({ kind: "error", text: errMsg(e) }); } finally { setConfirmRemove(null); setBusy(null); }
   };
@@ -52,9 +60,18 @@ export function MyModels({ onNavigate, onRestoreBest, runtime }: any) {
     <div className="screen">
       <h1>My Models <span className="muted h-sub">the models on this computer, and how fast they really run</span></h1>
       {msg && <Banner kind={msg.kind}>{msg.text}</Banner>}
-      <FoldersPanel onChange={() => {}} />
-      <Btn onClick={() => api.refreshAvailability().catch((e) => setMsg({ kind: "error", text: errMsg(e) }))}
-           title="Re-check whether models on disconnected drives are back">Check for models on disconnected drives</Btn>
+      <FoldersPanel onChange={() => refresh(v => v + 1)} />
+      <div className="library-tools">
+        <input type="search" aria-label="Filter models" placeholder="Search name or architecture" value={query} onChange={e=>setQuery(e.target.value)}/>
+        <select value={provider} onChange={e=>setProvider(e.target.value)} aria-label="Filter by compatible engine">
+          <option value="">All engines</option><option value="strata">Strata</option><option value="llama.cpp">llama.cpp</option><option value="ninfer">NInfer</option>
+        </select>
+        <strong>{visible.length} shown · {count} local</strong>
+        <label><input type="checkbox" checked={includeMissing} onChange={e => setIncludeMissing(e.target.checked)}/> Include missing ({models.length-count})</label>
+        <Btn onClick={() => api.refreshAvailability().then(()=>refresh(v => v+1)).catch((e) => setMsg({ kind: "error", text: errMsg(e) }))}
+           title="Re-check whether models on disconnected drives are back">Check drives</Btn>
+      </div>
+      {!visible.length && models.length > 0 && <Banner kind="info">{query || provider ? "No matching models." : "No files available. Check your drives or add a model folder."}</Banner>}
 
       {models.length === 0 && (
         <Banner kind={foundAccessories.length ? "info" : "warn"}>
@@ -64,7 +81,7 @@ export function MyModels({ onNavigate, onRestoreBest, runtime }: any) {
         </Banner>
       )}
 
-      {models.map((m: any) => {
+      {visible.map((m: any) => {
         const prof = m.profile;
         const bench = m.best_benchmark;
         const running = runtime?.artifact_id === m.id && runtime?.state === "ready";
@@ -86,7 +103,7 @@ export function MyModels({ onNavigate, onRestoreBest, runtime }: any) {
               <div className="model-actions">
                 {m.availability === "missing" && <StatusPill status="MISSING" title={m.local_path} />}
                 {running && <StatusPill status="READY" />}
-                <Btn kind="primary" onClick={() => runModel(m)} disabled={busy === m.id || !m.present || !!owner}>
+                <Btn kind="primary" onClick={() => runModel(m)} disabled={busy === m.id || !m.present || !!owner || (m.compat?.["llama.cpp"]?.status==="INCOMPATIBLE" && m.compat?.strata?.status!=="SUPPORTED_UNTESTED" && m.artifact_kind!=="ninfer")}>
                   {busy === m.id ? "Loading…" : running ? "Restart" : prof ? "Run with best settings" : "Run"}
                 </Btn>
                 {running && <Btn onClick={() => onNavigate("chat", m.id)}>Chat</Btn>}

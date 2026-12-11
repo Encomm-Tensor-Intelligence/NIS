@@ -335,14 +335,20 @@ async def _update_scheduler_loop() -> None:
 
 def _update_watchlist() -> list[str]:
     """Engines whose policy asks NIS to check for updates by itself."""
-    per_engine = db.get_json("engine_update_policies") or {}
-    ids = {engine for engine, policy in per_engine.items() if policy in ("notify", "automatic")}
-    if (db.get_json("engine_update_policy_global") or "manual") in ("notify", "automatic"):
-        ids.update(("llama.cpp", "ninfer", "strata"))
-    return sorted(ids)
+    from ..backends.engine_manager import _policy_for
+    return [e for e in ("strata", "llama.cpp", "ninfer") if _policy_for(db, e) in ("notify", "automatic")]
 
 
-async def check_engine_updates_periodic() -> dict[str, Any]:
+async def check_engine_updates_periodic(manual: bool = False) -> dict[str, Any]:
+    if _state.get("updating"):
+        return {"running": True, "engine": _state["updating"]}
+    try:
+        return await _check_updates(manual)
+    finally:
+        _state.pop("updating", None)
+
+
+async def _check_updates(manual: bool) -> dict[str, Any]:
     """Run the update policies that asked to be checked (notify/automatic), once.
 
     Never runs while inference or an exclusive job is busy: the results are
@@ -350,22 +356,36 @@ async def check_engine_updates_periodic() -> dict[str, Any]:
     """
     from ..backends import engine_manager
     from ..backends.strata import terminal_version
-    ids = _update_watchlist()
+    ids = ["strata", "llama.cpp", "ninfer"] if manual else _update_watchlist()
     if not ids:
         return {"checked": [], "results": []}
     busy = engine_manager.is_engine_busy(runtime.state, active_benchmark=bool(jobs.running_exclusive()))
+    if busy:
+        out = {"checked": [], "deferred_busy": True, "results": [], "checked_at": now_iso()}
+        db.set_json("engine_update_notifications", out)
+        return out
     results: list[dict[str, Any]] = []
     for engine_id in ids:
+        _state["updating"] = engine_id
         installed = None
         if engine_id == "strata":
             installed = terminal_version()
         elif engine_id == "ninfer":
-            installed = (db.get_json("backend_install_ninfer") or {}).get("tag")
+            exe = find_ninfer_exe()
+            installed = Path(exe).parents[2].name if exe else None
         elif engine_id == "llama.cpp":
-            installed = BACKEND_CATALOG.get("llama.cpp", {}).get("installed")
+            pref = db.get_json("llama_active_candidate") or {}
+            installed = pref.get("build") if pref.get("path") and Path(pref["path"]).is_file() else (
+                BACKEND_CATALOG["llama.cpp"]["installed"] if Path(BACKEND_EXE).is_file() else None)
+        if not installed:
+            results.append({"engine_id":engine_id, "action":"skipped", "reason":"Not installed"})
+            continue
         results.append(await asyncio.to_thread(
             engine_manager.check_and_enforce_updates, db, engine_id,
             engine_busy=busy, installed_version=installed))
+        if results[-1]["action"] == "installed" and engine_id == "strata":
+            _state["strata_adapter"] = None
+            await ensure_strata_probed()
     db.set_json("engine_update_notifications", {"checked_at": now_iso(),
                                                 "deferred_busy": busy, "results": results})
     return {"checked": ids, "deferred_busy": busy, "results": results}
@@ -374,7 +394,8 @@ async def check_engine_updates_periodic() -> dict[str, Any]:
 @app.get("/api/backends/update-notifications")
 async def update_notifications() -> dict[str, Any]:
     """The latest periodic policy check, for the Inference Engines panel."""
-    return db.get_json("engine_update_notifications") or {"checked_at": None, "results": []}
+    return {**(db.get_json("engine_update_notifications") or {"checked_at": None, "results": []}),
+            "running": _state.get("updating")}
 
 
 # --------------------------------------------------------------------------
@@ -454,7 +475,7 @@ async def residency_status() -> dict[str, Any]:
 @app.post("/api/backends/update-check")
 async def run_update_check_now() -> dict[str, Any]:
     """Check every engine on the notify/automatic watchlist right now (manual trigger)."""
-    return await check_engine_updates_periodic()
+    return await check_engine_updates_periodic(manual=True)
 
 
 # The uvicorn server while this module runs as a process. /api/shutdown sets its exit flag so
@@ -561,6 +582,7 @@ class BenchmarkRequest(BaseModel):
 
 
 class OptimizeRequest(BaseModel):
+    deep_search: bool = False  # use each engine’s full candidate plan in Auto mode
     artifact_id: str
     objective: Literal["balanced", "speed", "prefill", "ttft", "max_context", "server"] = "balanced"
     context_tokens: int = Field(4096, gt=0)   # the user's choice: never capped by a speed prediction
@@ -570,10 +592,8 @@ class OptimizeRequest(BaseModel):
     # Phase 21: "auto" measures every compatible installed engine (focused candidates,
     # one verified cross-engine winner); naming an engine benchmarks that engine only.
     engine: Literal["auto", "llama.cpp", "strata", "ninfer"] = "auto"
-    # Phase 22: what "best" means for this user. Fastest inference = decode rate
-    # (unchanged). Fastest first response weighs load time + first token, so a
-    # slow-loading engine is not chosen for a quick request on steady-state TPS alone.
-    # Memory efficient weighs the load's real VRAM+RAM footprint.
+    # Fastest inference follows the selected objective. Alternative rankings
+    # compare load + first token or peak VRAM when all finalists report it.
     preference: Literal["fastest_inference", "fastest_first_response", "memory_efficient"] = "fastest_inference"
 
 
@@ -674,7 +694,7 @@ async def backends() -> list[dict[str, Any]]:
     from ..backends.registry import LLAMA_VARIANTS, recommend_llama_variant
     out: list[dict[str, Any]] = []
     a = _state.get("adapter")
-    if a is None or not Path(BACKEND_EXE).is_file() or not a.manifest.verified_flags_verified_at:
+    if a is None or not Path(getattr(a, "exe", BACKEND_EXE)).is_file() or not a.manifest.verified_flags_verified_at:
         rec = recommend_llama_variant(_gpu_list())
         out.append({
             "backend_id": "llama.cpp", "present": False, "managed": True,
@@ -689,7 +709,7 @@ async def backends() -> list[dict[str, Any]]:
         out.append({
             "backend_id": "llama.cpp", "present": True, "managed": True, "active": runtime.adapter is a,
             "version": m.executable_version, "build": m.build, "commit": m.commit,
-            "executable": BACKEND_EXE, "sha256": m.executable_sha256,
+            "executable": str(a.exe), "sha256": m.executable_sha256,
             "formats": m.formats, "modalities": m.modalities,
             "verified_flags": m.verified_flags,
             "architectures_verified_here": sorted(m.architectures or []),
@@ -1275,7 +1295,7 @@ def _compat_for(path: str, insp: dict[str, Any], artifact_id: str | None = None)
         out["llama.cpp"] = {"status": "ACCESSORY", "managed": True, "reason": accessory}
         out["ninfer"] = {"status": "ACCESSORY", "managed": True, "reason": accessory}
         return out
-    if a is None or not Path(BACKEND_EXE).is_file():
+    if a is None or not Path(getattr(a, "exe", BACKEND_EXE)).is_file():
         out["llama.cpp"] = {"status": "NOT_INSTALLED", "managed": True,
                             "reason": f"llama.cpp backend is not installed ({BACKEND_EXE})"}
     elif insp.get("error"):
@@ -1302,6 +1322,16 @@ def _compat_for(path: str, insp: dict[str, Any], artifact_id: str | None = None)
             out["llama.cpp"] = {"status": "UNKNOWN", "managed": True, "arch_support": support,
                                 "reason": f"architecture '{arch}' was not found by name in the installed "
                                           "engine; it may still run — trying it is the only way to know"}
+    if kind in ("model", "gguf"):
+        from ..backends.strata import model_support, prepared_qwen
+        if prepared_qwen(path):
+            out["llama.cpp"] = {"status":"INCOMPATIBLE", "managed":True, "reason":"Requires the Strata pack and PLE"}
+        if _state.get("strata_adapter"):
+            verdict = model_support(path, insp.get("arch"))
+            out["strata"] = {"status":"SUPPORTED_UNTESTED" if verdict.supported else "INCOMPATIBLE",
+                             "managed":True, "reason":verdict.reason}
+        else:
+            out["strata"] = {"status":"NOT_INSTALLED", "managed":True, "reason":"Strata is not installed"}
     na = _state.get("ninfer_adapter")
     if na is None:
         out["ninfer"] = {"status": "NOT_INSTALLED", "managed": True, "reason": "ninfer-all is not installed"}
@@ -1327,6 +1357,7 @@ def _decorate_models(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for r in rows:
         p = Path(r["local_path"])
         r["present"] = p.is_file()
+        r["personal_reference"] = db.get_json("personal-reference:" + r["id"])
         if r["present"]:
             r["inspection"] = inspect_artifact(r["local_path"])
             r["compat"] = _compat_for(r["local_path"], r["inspection"], r["id"])
@@ -1379,6 +1410,20 @@ async def local_models() -> list[dict[str, Any]]:
     rows = db.query("SELECT * FROM model_artifacts ORDER BY added_at DESC")
     # Header reads and identity stamps touch the disk (possibly a slow or disconnected drive).
     return await asyncio.to_thread(_decorate_models, rows)
+
+
+class PersonalReference(BaseModel):
+    decode_tps: float = Field(gt=0, allow_inf_nan=False)
+    prefill_tps: float = Field(gt=0, allow_inf_nan=False)
+    engine: Literal["strata", "llama.cpp", "ninfer"]
+
+
+@app.post("/api/models/{artifact_id}/reference")
+async def personal_reference(artifact_id: str, req: PersonalReference):
+    # A user-entered comparison point never enters the optimizer evidence tables.
+    get_runnable_artifact(artifact_id)
+    db.set_json("personal-reference:" + artifact_id, req.model_dump())
+    return {"ok": True}
 
 
 @app.post("/api/models/local/import")
@@ -2283,7 +2328,7 @@ async def runtime_status() -> dict[str, Any]:
     await runtime_poll()
     st = runtime.status()
     st["backend_id"] = getattr(runtime.adapter, "backend_id", None) if runtime.adapter else None
-    st["blocked_by"] = jobs.runtime_blocked_reason()
+    st["blocked_by"] = ("Updating " + _state["updating"]) if _state.get("updating") else jobs.runtime_blocked_reason()
     st["inference"] = inference.snapshot()
     if runtime.adapter is not None and runtime.state in ("ready", "loading", "starting"):
         # While loading, surface the engine's own progress (Strata prints "Loading the
@@ -2487,7 +2532,9 @@ async def engine_manager_status() -> dict[str, Any]:
     """The unified engine discovery + compatibility + recommendation view."""
     from ..backends.engine_manager import discover_engines
     engines = await asyncio.to_thread(discover_engines, db, ROOT)
-    return {"engines": engines, "active_preference": db.get_json("llama_active_candidate")}
+    return {"engines": engines, "active_preference": db.get_json("llama_active_candidate"),
+            "global_policy": db.get_json("engine_update_policy_global") or "manual",
+            "policies": db.get_json("engine_update_policies") or {}}
 
 
 class AttachRequest(BaseModel):
@@ -2637,7 +2684,7 @@ async def optimization_engines(art: dict[str, Any], requested: str = "auto") -> 
             out.append({**entry, "available": False, "reason": f"compatibility check failed: {e}"})
             continue
         if not insp.supported:
-            out.append({**entry, "available": False, "reason": insp.reason})
+            out.append({**entry, "available": False, "reason": insp.reason, "compat": insp.status.value})
             continue
         out.append({**entry, "available": True, "adapter": adapter, "compat": insp.status.value,
                     "reason": insp.reason, "extra": insp.extra,
@@ -2781,6 +2828,7 @@ async def model_engines(artifact_id: str, preference: str = "fastest_inference")
             "available": bool(e.get("available")),
             "version": e.get("version"),
             "compat": e.get("compat"),
+            "component": (e.get("extra") or {}).get("strata_engine"),
             "reason": e.get("reason"),
             "verified": evidence,
             "recommended_profiles": profiles,
@@ -3028,6 +3076,8 @@ async def estimate(req: EstimateRequest) -> dict[str, Any]:
 # Benchmarks
 # --------------------------------------------------------------------------
 def require_runtime_available() -> None:
+    if _state.get("updating"):
+        raise HTTPException(409, f"Checking updates for {_state['updating']}. Retry after the check.")
     reason = jobs.runtime_blocked_reason()
     if reason:
         raise HTTPException(409, f"a runtime operation is in progress: {reason}")
@@ -3390,8 +3440,6 @@ async def start_optimize(req: OptimizeRequest) -> dict[str, Any]:
                      json.loads(p["config_json"]).get("parallel_slots") == req.concurrency), None)
 
     all_tuners: list[Any] = []
-
-    all_tuners: list[Any] = []
     tuners_by_engine: dict[str, Any] = {}
 
     def new_tuner(entry: dict[str, Any]) -> Any:
@@ -3432,7 +3480,7 @@ async def start_optimize(req: OptimizeRequest) -> dict[str, Any]:
             saved = db.get_json("opt-evidence:" + profile["id"])
             # A fresh multi-engine comparison measures every engine NOW on the same
             # workload — a saved verdict from an earlier session is not comparable.
-            if saved and not req.refresh and allow_reuse:
+            if saved and not req.refresh and not req.deep_search and allow_reuse:
                 reusable, why = evidence_reusable(saved, band, ttl_hours)
                 if reusable:
                     return {**saved["result"], "engine": backend_id, "reused": True,
@@ -3445,7 +3493,7 @@ async def start_optimize(req: OptimizeRequest) -> dict[str, Any]:
                 "ninfer": "native .ninfer artifact"}.get(backend_id, "native artifact for this backend")
         result = await tuner.run(req.objective, context_tokens=req.context_tokens, incumbent=incumbent,
                                  concurrency=req.concurrency, workload=req.workload,
-                                 prepare_note=note, focused=multi,
+                                 prepare_note=note, focused=multi and not req.deep_search,
                                  progress_cb=await progress_for(backend_id))
         if result.get("ok") and (not fp or await asyncio.to_thread(evidence_identity, art, adapter) != fp):
             result.update(ok=False, reason="execution identity unavailable or changed during verification")
@@ -3456,20 +3504,21 @@ async def start_optimize(req: OptimizeRequest) -> dict[str, Any]:
                 "incumbent_profile_id": profile["id"] if profile else None,
                 "incumbent_config": incumbent, "fingerprint": fp, **result}
 
-    def _verdict_sort_key(entry: dict[str, Any]) -> float:
-        """Higher is better. The preference decides the metric; the objective's own
-        score is the fallback whenever the preference's numbers are missing."""
+    def _objective_score(entry: dict[str, Any]) -> float | None:
         w = entry.get("winner") or {}
-        s = score(w, req.objective) or 0.0
+        if req.objective == "max_context":
+            return w.get("minimum_tested_fill")
+        return score(w, req.objective)
+
+    def _preference_score(entry: dict[str, Any]) -> float | None:
+        w = entry.get("winner") or {}
         if req.preference == "fastest_first_response":
             ttft, load = w.get("ttft_ms"), w.get("load_s")
-            if isinstance(ttft, (int, float)):
-                return -(float(ttft) + 1000.0 * float(load or 0.0))
-        if req.preference == "memory_efficient":
-            mem = w.get("peak_vram_mib")
-            if isinstance(mem, (int, float)):
-                return -float(mem)
-        return s
+            if ttft is not None and load is not None:
+                return -(ttft + 1000 * load)
+        if req.preference == "memory_efficient" and w.get("peak_vram_mib") is not None:
+            return -w["peak_vram_mib"]
+        return None
 
     def cross_engine_verdict(engine_results: list[dict[str, Any]]) -> dict[str, Any]:
         """The verified winner across engines: same workload, same gates, measured now."""
@@ -3481,8 +3530,12 @@ async def start_optimize(req: OptimizeRequest) -> dict[str, Any]:
                        "load_s": (r.get("winner") or {}).get("load_s"),
                        "peak_vram_mib": (r.get("winner") or {}).get("peak_vram_mib"),
                        "reused": bool(r.get("reused"))} for r in engine_results]
-        scored = [(_verdict_sort_key(r), r) for r in engine_results]
-        scored = [(s, r) for s, r in scored if s is not None and r.get("ok") and s != 0.0]
+        # Compare like units. Missing timing or VRAM must never outrank a
+        # measurement just because a positive TPS beats a negative latency.
+        eligible = [r for r in engine_results if r.get("ok") and _objective_score(r)]
+        preferred = [(_preference_score(r), r) for r in eligible]
+        use_preference = all(value is not None for value, _ in preferred)
+        scored = preferred if use_preference else [(_objective_score(r), r) for r in eligible]
         scored.sort(key=lambda pair: pair[0], reverse=True)
         if not scored:
             return {"ok": False, "engine_results": engine_results, "comparison": comparison,
@@ -3497,6 +3550,7 @@ async def start_optimize(req: OptimizeRequest) -> dict[str, Any]:
         return {**best, "engine": best["engine"], "engines": engine_results,
                 "comparison": comparison, "cross_engine": True,
                 "preference": req.preference,
+                "preference_fallback": req.preference != "fastest_inference" and not use_preference,
                 "cross_engine_margin": margin}
 
     async def optimize() -> dict[str, Any]:

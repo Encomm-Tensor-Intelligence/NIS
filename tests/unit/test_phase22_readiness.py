@@ -194,7 +194,7 @@ def test_offline_update_check_reports_failure_and_preserves_the_engine(tmp_path,
     def offline_check(installed_version, channel="stable"):
         raise RuntimeError("network unreachable")
 
-    monkeypatch.setattr("services.backends.strata_installer.check_updates", offline_check)
+    monkeypatch.setattr("services.backends.updates.strata_update", offline_check)
     result = engine_manager.check_and_enforce_updates(db, "strata", engine_busy=False,
                                                       installed_version="0.1.70")
     assert result["action"] == "failed"

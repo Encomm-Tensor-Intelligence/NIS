@@ -1,8 +1,12 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { accessories, api, describeConfig, errMsg, fmtBytes, fmtNum, fmtTokens, OBJECTIVES, OBJECTIVE_METRIC, runnable, usePoll } from "../api";
+import { api, describeConfig, errMsg, fmtBytes, fmtNum, fmtTokens, OBJECTIVES, OBJECTIVE_METRIC, runnable, usePoll } from "../api";
 import { Banner, Btn, Prov, Row, StageBar, Stat, StatusPill } from "../components";
 
-type Job = { id: string; artifactId: string; objective: string; startedAt: number; context: number };
+import { Box, FolderOpen, Play, Scale, ScanText, SlidersHorizontal, Zap } from "lucide-react";
+import { Flow } from "../Flow";
+import { EngineBoard } from "../EngineBoard";
+
+type Job = { engine?: string; workload?: string; preference?: string; deep?: boolean; id: string; artifactId: string; objective: string; startedAt: number; context: number };
 const STORAGE_KEY = "nis.optimize.job";
 
 // Default context the search runs at; the user can raise it (Phase 15 B3/A5) — a slow
@@ -87,15 +91,24 @@ export function AutoOptimize({ selectedModel, onNavigate, onRestoreBest, runtime
   const [engine, setEngine] = useState("auto");
   // Phase 22: what "best" means for this session.
   const [preference, setPreference] = useState("fastest_inference");
-  const engineList = usePoll<any>(() => api.modelEngines(artifactId, preference), 20000,
-                                  !!artifactId, `${artifactId}:${preference}`);
+  const [deep,setDeep] = useState(false);
+  const [starting,setStarting] = useState(false);
+  const engineData = usePoll<any>(async () => {
+    try { return { id:artifactId, ...await api.modelEngines(artifactId, preference) }; }
+    catch (e) { return { id:artifactId, error:errMsg(e) }; }
+  },
+    20000, !!artifactId, artifactId);
+  const engineList = engineData?.id === artifactId ? engineData : null;
+  const engines = engineList?.engines || [];
+  const available = engines.filter((e:any) => e.available);
   const [job, setJob] = useState<Job | null>(loadJob);
   const [status, setStatus] = useState<any>(null);
   // The model list is refreshed the moment a run finishes, so the model's chip ("verified here")
   // agrees with the result on screen instead of lagging behind by one poll.
-  const allModels = usePoll<any[]>(() => api.localModels(), 8000, true, status?.done) || [];
+  const library = usePoll<any[]>(() => api.localModels(), 8000, true, status?.done);
+  const allModels = library || [];
   const models = runnable(allModels);
-  const foundAccessories = accessories(allModels);
+
   const [err, setErr] = useState<string | null>(null);
   const [, setClock] = useState(0);
 
@@ -121,22 +134,34 @@ export function AutoOptimize({ selectedModel, onNavigate, onRestoreBest, runtime
     if (selectedModel && !job) setArtifactId(selectedModel);
   }, [selectedModel]);
   useEffect(() => {
-    if (!models.length) return;
+    if (!models.length || (job && !status?.done)) return;
+    if (job && !models.some(m => m.id === job.artifactId && m.present)) {
+      localStorage.removeItem(STORAGE_KEY);
+      setStatus(null); setJob(null); setEngine("auto");
+    }
     const current = models.find((m: any) => m.id === artifactId);
     if (current?.present) return;
     const first = models.find((m: any) => m.present);
-    if (first) setArtifactId(first.id);
-  }, [models, artifactId]);
+    if (first) { setEngine("auto"); setArtifactId(first.id); }
+  }, [models, artifactId, job]);
 
   useEffect(() => {
     if (!job) return;
     let active = true;
     let timer: ReturnType<typeof setTimeout>;
     setArtifactId(job.artifactId);
+    setEngine(job.engine || "auto"); setObjective(job.objective);
+    setPreference(job.preference || "fastest_inference"); setWorkload(job.workload || "balanced"); setDeep(!!job.deep);
+    if(job.objective==="max_context") setMaxContext(job.context); else setSearchContext(job.context);
     const poll = async () => {
       try {
         const next = await api.optimizeStatus(job.id);
         if (!active) return;
+        setErr(null);
+        if(next.done && selectedModel && selectedModel !== job.artifactId) {
+          localStorage.removeItem(STORAGE_KEY);
+          setJob(null); setArtifactId(selectedModel); setEngine("auto"); return;
+        }
         setStatus(next);
         if (next.done) return;
       } catch (e: any) {
@@ -152,9 +177,10 @@ export function AutoOptimize({ selectedModel, onNavigate, onRestoreBest, runtime
     };
     void poll();
     return () => { active = false; clearTimeout(timer); };
-  }, [job]);
+  }, [job,selectedModel]);
 
   const running = !!job && !status?.done;
+  const busy = running || starting;
   useEffect(() => {
     if (!running) return;
     const id = setInterval(() => setClock((t) => t + 1), 1000);
@@ -162,26 +188,28 @@ export function AutoOptimize({ selectedModel, onNavigate, onRestoreBest, runtime
   }, [running]);
 
   const model = models.find((m: any) => m.id === artifactId);
-  const backendById = useMemo(() => Object.fromEntries(backends.map((b: any) => [b.backend_id, b])), [backends]);
+
   const primaryBackend = model?.artifact_kind === "ninfer" ? "ninfer" : "llama.cpp";
-  const primary = backendById[primaryBackend];
+
   // Start from the context the pre-download prediction planned, when there is one:
   // Stage A hands its starting point to Stage B (the search still measures everything).
   useEffect(() => {
     const predicted = model?.predicted?.context_tokens;
-    if (predicted && objective !== "max_context") setSearchContext(predicted);
+    if (!job && predicted && objective !== "max_context") setSearchContext(predicted);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [model?.id]);
 
-  const start = async (refresh = false) => {
+  const start = async () => {
     setErr(null);
     try {
+      setStarting(true);
+      onNavigate("optimize", artifactId);
       const context = objective === "max_context" ? maxContext : searchContext;
-      const r = await api.startOptimize({ artifact_id: artifactId, objective, context_tokens: context, workload, refresh, engine, preference });
-      const nj: Job = { id: r.job_id ?? r.optimize_id, artifactId, objective, startedAt: Date.now(), context };
+      const r = await api.startOptimize({ artifact_id: artifactId, objective, context_tokens: context, workload, refresh: true, engine, preference, deep_search: deep && engine==="auto" });
+      const nj: Job = { id: r.job_id ?? r.optimize_id, artifactId, objective, startedAt: Date.now(), context, engine, workload, preference, deep };
       setStatus(null); setJob(nj);
       localStorage.setItem(STORAGE_KEY, JSON.stringify(nj));
-    } catch (e) { setErr(errMsg(e)); }
+    } catch (e) { setErr(errMsg(e)); } finally { setStarting(false); }
   };
 
   const runModel = async () => {
@@ -194,10 +222,12 @@ export function AutoOptimize({ selectedModel, onNavigate, onRestoreBest, runtime
   const events: any[] = status?.events || status?.result?.events || [];
   const result = status?.result;
   const stages = useMemo(() => {
-    const furthest = events.reduce((acc, e) => Math.max(acc, stageIndex(e)), -1);
+    const currentEngine = events[events.length - 1]?.engine;
+    const currentEvents = events.filter(e => e.engine === currentEngine);
+    const furthest = currentEvents.reduce((acc, e) => Math.max(acc, stageIndex(e)), -1);
     const current = furthest < 0 ? 0 : Math.min(furthest, 4);
-    const lastBench = [...events].reverse().find((e) => BENCH_STAGES.has(e.stage) && e.total);
-    const lastVerify = [...events].reverse().find((e) => String(e.stage).startsWith("verify"));
+    const lastBench = [...currentEvents].reverse().find((e) => BENCH_STAGES.has(e.stage) && e.total);
+    const lastVerify = [...currentEvents].reverse().find((e) => String(e.stage).startsWith("verify"));
     const notes: Record<number, React.ReactNode> = {
       0: "Reading the model file, engine and hardware",
       1: "Checking the engine is ready and listing configurations to test",
@@ -292,164 +322,105 @@ export function AutoOptimize({ selectedModel, onNavigate, onRestoreBest, runtime
   const compResult = compStatus?.result;
 
   return (
-    <div className="screen">
-      <h1>Auto Optimize <span className="muted h-sub">finds the fastest settings for a model on this computer by measuring them</span></h1>
+    <div className={"screen studio" + (running ? " measuring" : "")}>
+      <header className="hero">
+        <Flow/>
+        <div className="eyebrow"><span/> Local inference lab</div>
+        <h1>Auto Optimize</h1>
+        <p>Find the fastest engine and settings for your hardware.</p>
+      </header>
       {err && <Banner kind="error">{err}</Banner>}
-
-      <div className="card">
-        <h2>1. Choose a model and what to optimize for</h2>
-        {!models.some((m: any) => m.present) &&
-          <Banner kind="info">No models yet. <Btn onClick={() => onNavigate("discover")}>Find a model to download</Btn> or add a folder of models you already have in <Btn onClick={() => onNavigate("mymodels")}>My Models</Btn>.</Banner>}
-        <Row k="Model">
-          <select value={artifactId} onChange={(e) => {
+      <section className="card model-strip">
+        <span className="icon-tile"><Box/></span>
+        <div>
+          <label htmlFor="model-file">Local model</label>
+          {model ? <select id="model-file" value={artifactId} disabled={busy} onChange={e => {
             localStorage.removeItem(STORAGE_KEY);
-            setJob(null); setStatus(null); setArtifactId(e.target.value);
-          }} disabled={running}>
-            {models.map((m: any) => (
-              <option key={m.id} value={m.id} disabled={!m.present}>
-                {m.file_name}{m.is_moe ? " · MoE" : ""}{m.present ? "" : " (file missing)"}
-              </option>
-            ))}
-          </select>
-        </Row>
-        {model && (
-          <Row k="About">
-            <span className="muted small">
-              {model.inspection?.arch || "unknown architecture"}{model.inspection?.quant ? ` · ${model.inspection.quant}` : ""}
-              {model.size_bytes ? ` · ${fmtBytes(model.size_bytes)}` : ""}
-              {model.inspection?.n_experts ? ` · ${model.inspection.n_experts} experts` : ""}
-              {model.shard_count > 1 ? ` · ${model.shard_count} files` : ""}
-            </span>
-          </Row>
-        )}
-        <Row k="Engine">
-          {engineList?.engines?.length ? (
-            <span>
-              <label className="chip" title="Measure every compatible installed engine and keep the verified winner">
-                <input type="radio" name="engine" checked={engine === "auto"} onChange={() => setEngine("auto")} disabled={running} />
-                {" "}Auto <span className="muted small">
-                  {engineList.recommended ? `— starts with ${engineList.recommended.engine_id} (${engineList.recommended.confidence})` : ""}
-                </span>
-              </label>
-              {engineList.engines.map((e: any) => (
-                <label key={e.engine_id} className="chip" title={`${e.reason}${e.verified ? ` · measured ${fmtNum(e.verified.decode_tps, 1)} tok/s decode` : ""}`}
-                       style={{ opacity: e.available ? 1 : 0.55 }}>
-                  <input type="radio" name="engine" checked={engine === e.engine_id}
-                         onChange={() => setEngine(e.engine_id)} disabled={running || !e.available} />
-                  {" "}{e.name}
-                  {e.available ? (
-                    e.measured_here
-                      ? <span className="pill ok" style={{ marginLeft: 6 }}>VERIFIED {fmtNum(e.verified.decode_tps, 1)} tok/s</span>
-                      : <span className="pill muted" style={{ marginLeft: 6 }}>compatible</span>
-                  ) : <span className="pill err" style={{ marginLeft: 6 }}>unavailable</span>}
-                  {engineList.recommended?.engine_id === e.engine_id && engine === "auto" &&
-                    <span className="small" style={{ marginLeft: 6 }}>recommended first</span>}
-                </label>
-              ))}
-            </span>
-          ) : (
-            <span className="muted small">checking which installed engines can run this model…</span>
-          )}
-          {model && Object.entries(model.compat || {}).map(([id, c]: [string, any]) => (
-            <span key={id} className="chip">
-              <StatusPill status={c.status} title={c.reason} /> <span className="small">{id}</span>
-            </span>
-          ))}
-        </Row>
-        {engine === "auto" && (
-          <Row k="">
-            <span className="muted small">
-              Auto measures every compatible installed engine — here: {(engineList?.engines || []).filter((e: any) => e.available).map((e: any) => e.name).join(" and ") || "…"} —
-              with the same workload, and keeps the fastest verified one. A recommendation without a verified comparison is only a starting guess; Auto Optimize is what establishes the winner.
-            </span>
-          </Row>
-        )}
-        {primary && !primary.present && (
-          <Banner kind="warn">The {primaryBackend} engine is not installed, so this model cannot run yet. <Btn onClick={() => onNavigate("diag")}>Install it under Engines &amp; Diagnostics</Btn></Banner>
-        )}
-        <Row k="Optimize for">
-          <select value={objective} onChange={(e) => setObjective(e.target.value)} disabled={running} aria-label="Objective">
-            {OBJECTIVES.map((o) => <option key={o.key} value={o.key}>{o.label}</option>)}
-          </select>
-          <span className="muted small">{OBJECTIVES.find((o) => o.key === objective)?.detail}</span>
-        </Row>
-        {engine === "auto" && (
-          <Row k="Best means">
-            <select value={preference} onChange={(e) => setPreference(e.target.value)} disabled={running} aria-label="Engine preference">
-              <option value="fastest_inference">Fastest inference</option>
-              <option value="fastest_first_response">Fastest first response</option>
-              <option value="memory_efficient">Memory efficient</option>
-            </select>
-            <span className="muted small">
-              {preference === "fastest_first_response"
-                ? "ranks engines by load time + first token, so a slow-loading engine is not picked for quick requests"
-                : preference === "memory_efficient"
-                ? "ranks engines by the memory their load really reserved (GPU + RAM)"
-                : "ranks engines by measured decode speed (load time is not counted)"}
-            </span>
-          </Row>
-        )}
-        {objective !== "max_context" && (
-          <Row k="At context size">
-            <select value={searchContext} onChange={(e) => setSearchContext(+e.target.value)} disabled={running} aria-label="Context to optimize at">
-              {(CTX_SEARCH_CHOICES.includes(searchContext)
-                ? CTX_SEARCH_CHOICES : [...CTX_SEARCH_CHOICES, searchContext].sort((a, b) => a - b)).map((c) => (
-                <option key={c} value={c}>{fmtTokens(c)} tokens{c >= 65536 ? " · slow" : ""}</option>
-              ))}
-            </select>
-            <input type="number" min={1024} step={1024} value={searchContext} aria-label="Custom context tokens"
-                   onChange={(e) => { const v = Number(e.target.value); if (v >= 1024) setSearchContext(Math.min(v, 1048576)); }}
-                   style={{ width: 96, marginLeft: 8 }} disabled={running} />
-            <span className="muted small">the settings are optimized for this conversation size; large sizes warn but are never blocked</span>
-          </Row>
-        )}
-        {objective !== "max_context" && objective !== "server" && (
-          <Row k="Workload shape">
-            <select value={workload} onChange={(e) => setWorkload(e.target.value)} disabled={running} aria-label="Workload shape">
-              {WORKLOADS.map((w) => <option key={w.key} value={w.key}>{w.label}</option>)}
-            </select>
-            <span className="muted small">{WORKLOADS.find((w) => w.key === workload)?.detail}</span>
-          </Row>
-        )}
-        {objective === "max_context" && (
-          <Row k="Search up to">
-            <select value={maxContext} onChange={(e) => setMaxContext(+e.target.value)} disabled={running} aria-label="Maximum context to search">
-              {MAX_CONTEXT_CHOICES.map((c) => <option key={c} value={c}>{fmtTokens(c)} tokens</option>)}
-            </select>
-          </Row>
-        )}
-        <Row k="What happens">
-          <span className="muted small">
-            {engine === "auto"
-              ? "NIS measures every compatible installed engine (focused candidate sets per engine), then keeps the fastest verified one."
-              : `NIS tries a set of configurations on ${engine} (placement, expert location, memory budgets), measuring real speed for each.`}
-            {" "}Small models take a few minutes; a large model on a small graphics card can take up to about an hour.
-            Every candidate must answer correctly before its speed counts. Chat is paused while it runs.
-          </span>
-        </Row>
-        <div className="toolbar">
-          <Btn kind="primary" onClick={() => start()} disabled={!artifactId || running || !model?.present || !primary?.present}
-               ariaLabel={`Start optimizing ${model?.file_name || "the selected model"}`}>
-            AUTO OPTIMIZE
-          </Btn>
-          {job && !running && status && <Btn onClick={() => start(true)} disabled={!artifactId}>Optimize again</Btn>}
-          {running && <Btn kind="danger" onClick={() => job && api.cancelOptimize(job.id).catch((e) => setErr(errMsg(e)))}>Cancel</Btn>}
+            setJob(null); setStatus(null); setErr(null); setEngine("auto");
+            setArtifactId(e.target.value); onNavigate("optimize", e.target.value);
+          }}>{models.filter(m => m.present).map(m => <option key={m.id} value={m.id}>{m.file_name.startsWith("trunk40-") ? m.inspection?.model_name+" · "+m.file_name.slice(8) : m.file_name}</option>)}</select>
+          : <p>{library ? "Add a local folder or download a model to begin." : "Reading your model library…"}</p>}
         </div>
+        <div className="metadata">{[model?.inspection?.arch, model?.file_name?.match(/(?:IQ|Q|BF|F)\d[\w]*(?=\.gguf$)/i)?.[0], model?.is_moe && "MoE", model?.size_bytes && fmtBytes(model.size_bytes)].filter(Boolean).map(v => <span key={v}>{v}</span>)}</div>
+        <Btn onClick={() => onNavigate("mymodels")}><FolderOpen/> My Models</Btn>
+      </section>
+      <div className="lab-grid">
+        <section className="card setup">
+          <h2><SlidersHorizontal/> Benchmark setup</h2>
+          <label>Optimization goal{!["speed","prefill","balanced"].includes(objective) && " · " + OBJECTIVE_METRIC[objective]?.label}</label>
+          <div className="goals">
+            {["balanced","speed","prefill"].map((key,i) => <button key={key} disabled={busy} aria-pressed={objective===key}
+              onClick={() => setObjective(key)}>{[<Scale/>,<Zap/>,<ScanText/>][i]}{["Balanced","Decode","Prefill"][i]}</button>)}
+          </div>
+          <p className="caption">{OBJECTIVES.find(o => o.key === objective)?.detail}</p>
+          <div className="inputs">
+            <label>Engine<select disabled={busy} value={engine} onChange={e => setEngine(e.target.value)}>
+              <option value="auto">Auto · {available.length || "…"} compatible</option>
+              {available.map((e:any) => <option key={e.engine_id} value={e.engine_id} disabled={!e.available}>{e.name}</option>)}
+            </select></label>
+            {objective === "max_context" ? <label>Search up to<select disabled={busy} value={maxContext} onChange={e => setMaxContext(+e.target.value)}>
+              {MAX_CONTEXT_CHOICES.map(c => <option key={c} value={c}>{fmtTokens(c)} tokens</option>)}
+            </select></label> : <label>Context size<select disabled={busy} value={searchContext} onChange={e => setSearchContext(+e.target.value)}>
+              {Array.from(new Set([...CTX_SEARCH_CHOICES, searchContext])).sort((a,b)=>a-b).map(c => <option key={c} value={c}>{fmtTokens(c)} tokens</option>)}
+            </select></label>}
+          </div>
+          <details className="options">
+            <summary>Advanced options</summary>
+            <div className="inputs">
+              <label>All goals<select disabled={busy} value={objective} onChange={e=>setObjective(e.target.value)}>
+                {OBJECTIVES.map(o=><option key={o.key} value={o.key}>{o.label}</option>)}
+              </select></label>
+              {!["server","max_context"].includes(objective) && <label>Workload<select disabled={busy} value={workload} onChange={e=>setWorkload(e.target.value)}>
+                {WORKLOADS.map(w=><option key={w.key} value={w.key}>{w.label}</option>)}
+              </select></label>}
+              {objective !== "max_context" && <label>Custom context<input type="number" disabled={busy} min={1024} max={1048576} key={searchContext} defaultValue={searchContext}
+                onBlur={e=>{const n=Math.round(+e.target.value); if(n>=1024 && n<=1048576) setSearchContext(n); else e.target.value=String(searchContext);}}/></label>}
+              {engine === "auto" && <label>Rank engines by<select disabled={busy} value={preference} onChange={e=>setPreference(e.target.value)}>
+                <option value="fastest_inference">Selected goal</option>
+                <option value="fastest_first_response">Load + first token</option>
+                <option value="memory_efficient">Peak VRAM</option>
+              </select></label>}
+            </div>
+            {!["server","max_context"].includes(objective) && <p className="caption">{WORKLOADS.find(w=>w.key===workload)?.detail}</p>}
+          </details>
+          {engine === "auto" && available.length > 1 && <label className="deep">
+            <input disabled={busy} type="checkbox" checked={deep} onChange={e=>setDeep(e.target.checked)}/> Deep search <small>Full tuning plan · takes longer</small>
+          </label>}
+          {engine === "auto" && preference !== "fastest_inference" && <p className="caption">Engine ranking override · {preference === "memory_efficient" ? "Peak VRAM" : "Load + first token"}</p>}
+          {engineList?.error && <Banner kind="error">{engineList.error}</Banner>}
+          {engineList && !engineList.error && !available.length && <Banner kind="warn">No compatible engine ready. <Btn onClick={()=>onNavigate("diag")}>Manage engines</Btn></Banner>}
+          {running ? <Btn kind="danger" onClick={()=> job && api.cancelOptimize(job.id).catch(e=>setErr(errMsg(e)))}>Cancel benchmark · {elapsed}s</Btn>
+          : <Btn kind="primary" onClick={()=> start()} disabled={busy || !model?.present || !available.some((e:any)=>engine==="auto" || engine===e.engine_id) || !!runtime?.blocked_by}>
+            <Play fill="currentColor"/>{starting ? "Starting…" : status?.done ? "Run again" : "Run benchmark"}</Btn>}
+          <p className="caption">{runtime?.blocked_by && !running ? "Runtime busy · "+runtime.blocked_by : "Chat pauses during testing. Verified settings are saved automatically."}</p>
+        </section>
+        <EngineBoard reference={model?.personal_reference} engines={engines} running={running} events={events} winner={result?.ok ? winnerLabel : undefined}
+          active={job?.engine || engine} results={comparison.length ? comparison : result && job ? [{...winner, engine:winnerLabel, ok:result.ok, reason:result.reason}] : []}/>
       </div>
+
+      {status?.done && result?.ok && winner && <div className="card winner-strip">
+        <div><strong>{winnerLabel} · {OBJECTIVE_METRIC[job?.objective || "balanced"]?.label}</strong>
+          <div className="muted small">{describeConfig(winner.config, winnerLabel)} · {fmtTokens(result.context_tokens)} context</div>
+        </div>
+        <Btn kind="primary" onClick={runModel} disabled={!result.profile_id || runtime?.blocked_by}><Play/> Run model</Btn>
+      </div>}
 
       {running && job && (
         <div className="card">
-          <h2>2. Optimizing <span className="muted h-sub">started {elapsed ? `${Math.floor(elapsed / 60)}m ${elapsed % 60}s ago` : ""} · you can leave this screen; it keeps going</span></h2>
+          <h2>Optimizing <span className="muted h-sub">started {elapsed ? `${Math.floor(elapsed / 60)}m ${elapsed % 60}s ago` : ""} · you can leave this screen; it keeps going</span></h2>
           <StageBar stages={stages} />
+          <details><summary>Live debug log · {events.length} recent events</summary>
+            <pre className="logs">{events.slice().reverse().map(e => JSON.stringify(e)).join("\n")}</pre>
+          </details>
         </div>
       )}
 
       {status?.done && result && (
         <div className="card">
-          <h2>{runStatus === "COMPLETED_WITH_WINNER" ? "2. Optimized performance"
-            : runStatus === "COMPLETED_BASELINE_RETAINED" ? "2. Best configuration retained"
-            : runStatus === "COMPLETED_NO_VALID_CANDIDATE" ? "2. No verified winner"
-            : "2. Optimization stopped"}
+          <h2>{runStatus === "COMPLETED_WITH_WINNER" ? "Optimized performance"
+            : runStatus === "COMPLETED_BASELINE_RETAINED" ? "Best configuration retained"
+            : runStatus === "COMPLETED_NO_VALID_CANDIDATE" ? "No verified winner"
+            : "Optimization stopped"}
             {runStatus && <span className={`pill ${runStatus === "COMPLETED_WITH_WINNER" || runStatus === "COMPLETED_BASELINE_RETAINED" ? "ok" : runStatus === "COMPLETED_NO_VALID_CANDIDATE" ? "warn" : "err"}`}
               style={{ marginLeft: 10 }} title={RUN_STATUS_TEXT[runStatus]}>{runStatus === "COMPLETED_WITH_WINNER" ? "WINNER VERIFIED" : runStatus === "COMPLETED_BASELINE_RETAINED" ? "BASELINE KEPT" : runStatus === "COMPLETED_NO_VALID_CANDIDATE" ? "NO VERIFIED WINNER" : runStatus}</span>}
           </h2>
@@ -501,6 +472,7 @@ export function AutoOptimize({ selectedModel, onNavigate, onRestoreBest, runtime
           )}
           {result.ok && winner && (
             <>
+              {result.preference_fallback && <Banner kind="warn">Some engines lacked the requested timing or memory data. Engines were ranked by the optimization goal instead.</Banner>}
               {result.reused && <Banner kind="info">Reused earlier measurements of this model on the same engine and hardware ({result.reuse_reason || "still valid"}). Choose <b>Optimize again</b> to re-measure.</Banner>}
               {result.conclusion === "longest-verified-fill" && (
                 <Banner kind="info">Longest verified context: this configuration carried a real workload of at least{" "}
@@ -590,31 +562,23 @@ export function AutoOptimize({ selectedModel, onNavigate, onRestoreBest, runtime
                     </tbody>
                   </table>
                   <p className="muted small" style={{ marginTop: 6 }}>
-                    Every engine that can run this model was measured with identical work and the same correctness gates;
-                    the fastest verified one was saved and will be used for Run.
+                    The saved profile uses the verified winner for the selected ranking.
                   </p>
                 </>
               )}
 
               <div className="toolbar">
-                <Btn kind="primary" onClick={runModel} disabled={!result.profile_id || runtime?.blocked_by}>RUN MODEL</Btn>
-                <Btn onClick={() => result.profile_id && onRestoreBest(result.profile_id)} disabled={!result.profile_id}>RESTORE BEST SETTINGS</Btn>
+
+                <Btn onClick={() => result.profile_id && onRestoreBest(result.profile_id)} disabled={!result.profile_id}>Open verified settings</Btn>
               </div>
-              <div className="muted small">Run loads the model with the verified settings. Restore puts them into Advanced Settings, where you can change them and see the predicted effect.</div>
+              <div className="muted small">Review these settings in Advanced Settings before making changes.</div>
             </>
           )}
         </div>
       )}
 
-      {foundAccessories.length > 0 && (
-        <Banner kind="info">
-          Also found, not models by themselves: {foundAccessories.map((m: any) => m.file_name).join(", ")}.
-          These are vision projectors that belong beside a model. Image input is not verified in NIS, so they are not run.
-        </Banner>
-      )}
-
       <details className="card">
-        <summary className="muted">Advanced: compare engines or prepare this model for ninfer</summary>
+        <summary className="muted">Manual engine comparison &amp; NInfer conversion</summary>
         <h2 style={{ marginTop: 10 }}>Compare engines <span className="muted h-sub">the same test on each engine that can run this model</span></h2>
         <Row k="Engines">
           {backends.filter((b: any) => b.present && b.managed).map((b: any) => (
@@ -695,10 +659,10 @@ export function AutoOptimize({ selectedModel, onNavigate, onRestoreBest, runtime
         )}
       </details>
 
-      <label><input type="checkbox" checked={allHistory} onChange={e => setAllHistory(e.target.checked)} />
-        Show history for all models, including older runs without a model name</label>
+      <label className="history-switch"><input type="checkbox" checked={allHistory} onChange={e => setAllHistory(e.target.checked)} />
+        Include all models in history</label>
       {history.length > 0 && (
-        <details className="card" open={!running}>
+        <details className="card">
           <summary className="muted small">Benchmark history ({history.length} run{history.length === 1 ? "" : "s"})</summary>
           <table className="tbl">
             <thead><tr><th>When</th>{allHistory && <th>Model</th>}<th>Goal</th><th>Outcome</th><th>Decode</th><th>Prefill</th><th>Configured context</th><th>Verified fill</th><th></th></tr></thead>

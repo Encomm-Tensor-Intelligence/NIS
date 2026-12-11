@@ -369,6 +369,12 @@ export function describeConfig(cfg: any, backendId?: string): string {
   if (!cfg) return "default settings";
   const llama = !backendId || backendId === "llama.cpp" || backendId === "llamacpp";
   const parts: string[] = [];
+  if (backendId === "strata") {
+    const args = cfg.extra_args || [];
+    const key = args.includes("--mtp") ? "--mtp" : "--draft";
+    const index = args.indexOf(key);
+    return index < 0 ? "Strata managed placement" : "Strata · " + (key === "--mtp" ? "MTP " : "Drafting ") + args[index+1];
+  }
   const gl = cfg.gpu_layers;
   if (llama) {
     // Mirrors the engine adapter: only an explicit null omits -ngl (automatic fit); a missing
